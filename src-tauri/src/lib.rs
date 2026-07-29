@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::{DateTime, Local};
 use exif::{In, Tag};
-use image::{imageops::FilterType, DynamicImage, ImageFormat};
+use image::{imageops::FilterType, DynamicImage, ImageFormat, ImageReader, Limits};
 use reqwest::blocking::Client;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,7 @@ use std::{
     fs::{self, File},
     io::{BufReader, Cursor, Read},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -23,11 +23,48 @@ const DEFAULT_CATEGORIES: [&str; 11] = [
     "人物", "宠物", "风景", "建筑", "食物", "商品", "文档", "截图", "交通", "植物", "其他",
 ];
 
-#[derive(Default)]
+#[derive(Clone)]
 struct AppState {
     db_path: PathBuf,
-    roots: Mutex<Vec<PathBuf>>,
-    cancelled: Mutex<bool>,
+    roots: Arc<Mutex<Vec<PathBuf>>>,
+    analysis_control: Arc<(Mutex<AnalysisControl>, Condvar)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnalysisControl {
+    Idle,
+    Running,
+    Paused,
+    Cancelled,
+}
+
+impl Default for AnalysisControl {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+fn analysis_control_name(control: AnalysisControl) -> &'static str {
+    match control {
+        AnalysisControl::Idle => "idle",
+        AnalysisControl::Running => "running",
+        AnalysisControl::Paused => "paused",
+        AnalysisControl::Cancelled => "cancelled",
+    }
+}
+
+struct AnalysisRunGuard<'a> {
+    state: &'a AppState,
+}
+
+impl Drop for AnalysisRunGuard<'_> {
+    fn drop(&mut self) {
+        let (control, wake) = &*self.state.analysis_control;
+        if let Ok(mut control) = control.lock() {
+            *control = AnalysisControl::Idle;
+            wake.notify_all();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -115,7 +152,7 @@ impl Default for AppSettings {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct AnalysisProgress {
     current: usize,
     total: usize,
@@ -188,7 +225,7 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 fn dhash_file(path: &Path) -> Result<String, String> {
-    let image = image::open(path).map_err(app_error)?;
+    let image = read_image_limited(path)?;
     let gray = image.resize_exact(9, 8, FilterType::Triangle).grayscale().to_luma8();
     let mut hash = 0u64;
     for y in 0..8 {
@@ -201,6 +238,16 @@ fn dhash_file(path: &Path) -> Result<String, String> {
         }
     }
     Ok(format!("{hash:016x}"))
+}
+
+fn read_image_limited(path: &Path) -> Result<DynamicImage, String> {
+    let mut reader = ImageReader::open(path).map_err(app_error)?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(20_000);
+    limits.max_image_height = Some(20_000);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().map_err(app_error)
 }
 
 fn local_time(time: std::time::SystemTime) -> String {
@@ -227,26 +274,91 @@ fn scan_image(path: &Path) -> Result<ImageRecord, String> {
     })
 }
 
-fn scan_directory_impl(root: &Path) -> Result<Vec<ImageRecord>, String> {
+fn scan_directory_impl(root: &Path, app: Option<&AppHandle>) -> Result<Vec<ImageRecord>, String> {
     let mut records = Vec::new();
+    let mut processed = 0;
     for entry in WalkDir::new(root).follow_links(false).into_iter().filter_map(Result::ok) {
         let path = entry.path();
         if !entry.file_type().is_file() || !is_image(path) {
             continue;
         }
+        processed += 1;
+        let file = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_string();
+        if let Some(app) = app {
+            let _ = app.emit(
+                "scan-progress",
+                ScanProgress {
+                    processed,
+                    found: records.len(),
+                    file: file.clone(),
+                    status: "正在读取图片".into(),
+                },
+            );
+        }
         match scan_image(path) {
             Ok(record) => records.push(record),
             Err(_) => continue,
+        }
+        if let Some(app) = app {
+            let _ = app.emit(
+                "scan-progress",
+                ScanProgress {
+                    processed,
+                    found: records.len(),
+                    file,
+                    status: "已加入图片库".into(),
+                },
+            );
         }
     }
     records.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(records)
 }
 
-fn authorize_path(state: &AppState, path: &Path) -> Result<(), String> {
+fn resolve_path(path: &Path) -> Result<PathBuf, String> {
+    let mut missing_components = Vec::new();
+    let mut current = path;
+    while !current.exists() {
+        let component = current
+            .file_name()
+            .ok_or_else(|| "无法解析文件路径。".to_string())?;
+        missing_components.push(component.to_os_string());
+        current = current.parent().ok_or_else(|| "无法解析文件路径。".to_string())?;
+    }
+    let mut resolved = current.canonicalize().map_err(app_error)?;
+    for component in missing_components.iter().rev() {
+        resolved.push(component);
+    }
+    Ok(resolved)
+}
+
+#[derive(Serialize, Clone)]
+struct AnalysisRecordUpdate {
+    record: ImageRecord,
+    current: usize,
+    total: usize,
+}
+
+#[derive(Serialize, Clone)]
+struct ScanProgress {
+    processed: usize,
+    found: usize,
+    file: String,
+    status: String,
+}
+
+#[derive(Serialize, Clone)]
+struct AnalysisFinished {
+    records: Vec<ImageRecord>,
+    cancelled: bool,
+    error: Option<String>,
+}
+
+fn authorize_path(state: &AppState, path: &Path) -> Result<PathBuf, String> {
+    let resolved = resolve_path(path)?;
     let roots = state.roots.lock().map_err(app_error)?;
-    if roots.iter().any(|root| path.starts_with(root)) {
-        Ok(())
+    if roots.iter().any(|root| resolved.starts_with(root)) {
+        Ok(resolved)
     } else {
         Err("该目录尚未经用户选择授权。请先使用目录选择器选择它。".into())
     }
@@ -266,10 +378,14 @@ fn authorize_directory(state: State<AppState>, path: String) -> Result<(), Strin
 }
 
 #[tauri::command]
-fn scan_directory(state: State<AppState>, path: String) -> Result<Vec<ImageRecord>, String> {
+async fn scan_directory(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Vec<ImageRecord>, String> {
     let root = PathBuf::from(path).canonicalize().map_err(app_error)?;
-    authorize_path(&state, &root)?;
-    scan_directory_impl(&root)
+    let root = authorize_path(&state, &root)?;
+    scan_directory_impl(&root, Some(&app))
 }
 
 #[tauri::command]
@@ -341,13 +457,20 @@ fn analysis_schema(categories: &[String]) -> serde_json::Value {
 }
 
 fn thumbnail_base64(path: &Path, max_side: u32) -> Result<String, String> {
-    let source = image::open(path).map_err(app_error)?;
+    let source = read_image_limited(path)?;
     let resized = source.thumbnail(max_side.max(1), max_side.max(1)).to_rgb8();
     let mut output = Cursor::new(Vec::new());
     DynamicImage::ImageRgb8(resized)
         .write_to(&mut output, ImageFormat::Jpeg)
         .map_err(app_error)?;
     Ok(BASE64.encode(output.into_inner()))
+}
+
+#[tauri::command]
+fn image_preview(state: State<AppState>, path: String) -> Result<String, String> {
+    let path = authorize_path(&state, Path::new(&path))?;
+    let image = thumbnail_base64(&path, 480)?;
+    Ok(format!("data:image/jpeg;base64,{image}"))
 }
 
 fn cached_analysis(state: &AppState, hash: &str, model: &str, max_side: u32) -> Result<Option<AnalysisResult>, String> {
@@ -412,42 +535,162 @@ fn ask_ollama(record: &ImageRecord, settings: &AppSettings) -> Result<AnalysisRe
 
 #[tauri::command]
 fn cancel_analysis(state: State<AppState>) -> Result<(), String> {
-    *state.cancelled.lock().map_err(app_error)? = true;
+    let (control, wake) = &*state.analysis_control;
+    *control.lock().map_err(app_error)? = AnalysisControl::Cancelled;
+    wake.notify_all();
     Ok(())
+}
+
+#[tauri::command]
+fn get_analysis_status(state: State<AppState>) -> Result<String, String> {
+    let (control, _) = &*state.analysis_control;
+    Ok(analysis_control_name(*control.lock().map_err(app_error)?).to_string())
+}
+
+#[tauri::command]
+fn pause_analysis(state: State<AppState>) -> Result<(), String> {
+    let (control, _) = &*state.analysis_control;
+    let mut control = control.lock().map_err(app_error)?;
+    if *control == AnalysisControl::Running {
+        *control = AnalysisControl::Paused;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn resume_analysis(state: State<AppState>) -> Result<(), String> {
+    let (control, wake) = &*state.analysis_control;
+    let mut control = control.lock().map_err(app_error)?;
+    if *control == AnalysisControl::Paused {
+        *control = AnalysisControl::Running;
+        wake.notify_all();
+    }
+    Ok(())
+}
+
+fn wait_for_analysis_control(
+    app: &AppHandle,
+    state: &AppState,
+    current: usize,
+    total: usize,
+) -> Result<bool, String> {
+    let (control, wake) = &*state.analysis_control;
+    let mut control = control.lock().map_err(app_error)?;
+    while *control == AnalysisControl::Paused {
+        let _ = app.emit(
+            "analysis-progress",
+            AnalysisProgress {
+                current,
+                total,
+                file: String::new(),
+                status: "已暂停，等待继续".into(),
+            },
+        );
+        control = wake.wait(control).map_err(app_error)?;
+    }
+    Ok(*control != AnalysisControl::Cancelled)
+}
+
+fn analyze_images_impl(
+    app: AppHandle,
+    state: &AppState,
+    mut records: Vec<ImageRecord>,
+    settings: AppSettings,
+) -> Result<Vec<ImageRecord>, String> {
+    let total = records.iter().filter(|record| record.analysis.is_none()).count();
+    let mut completed = 0;
+    for record in records.iter_mut() {
+        if record.analysis.is_some() {
+            continue;
+        }
+        if !wait_for_analysis_control(&app, state, completed, total)? {
+            let _ = app.emit(
+                "analysis-progress",
+                AnalysisProgress {
+                    current: completed,
+                    total,
+                    file: String::new(),
+                    status: "已取消，已完成的结果已保留".into(),
+                },
+            );
+            break;
+        }
+        authorize_path(&state, Path::new(&record.path))?;
+        let file = record.name.clone();
+        let _ = app.emit("analysis-progress", AnalysisProgress { current: completed, total, file: file.clone(), status: "分析中".into() });
+        match cached_analysis(&state, &record.sha256, &settings.model, settings.analysis_max_side)? {
+            Some(result) => {
+                record.analysis = Some(result);
+                record.error = None;
+            }
+            None => match ask_ollama(record, &settings) {
+                Ok(result) => {
+                    save_cached_analysis(&state, &record.sha256, &settings, &result)?;
+                    record.analysis = Some(result);
+                    record.error = None;
+                }
+                Err(error) => record.error = Some(error),
+            },
+        }
+        completed += 1;
+        let _ = app.emit(
+            "analysis-record",
+            AnalysisRecordUpdate {
+                record: record.clone(),
+                current: completed,
+                total,
+            },
+        );
+        if record.error.is_some() {
+            let _ = app.emit("analysis-progress", AnalysisProgress { current: completed, total, file, status: "识别失败，继续下一张".into() });
+        } else if record.analysis.is_some() {
+            let _ = app.emit("analysis-progress", AnalysisProgress { current: completed, total, file, status: "已完成".into() });
+        }
+    }
+    Ok(records)
 }
 
 #[tauri::command]
 fn analyze_images(
     app: AppHandle,
     state: State<AppState>,
-    mut records: Vec<ImageRecord>,
+    records: Vec<ImageRecord>,
     settings: AppSettings,
-) -> Result<Vec<ImageRecord>, String> {
-    *state.cancelled.lock().map_err(app_error)? = false;
-    let total = records.len();
-    for (index, record) in records.iter_mut().enumerate() {
-        if *state.cancelled.lock().map_err(app_error)? {
-            break;
+) -> Result<(), String> {
+    {
+        let (control, _) = &*state.analysis_control;
+        let mut control = control.lock().map_err(app_error)?;
+        if matches!(*control, AnalysisControl::Running | AnalysisControl::Paused) {
+            return Err("已有图片分析任务正在运行。".into());
         }
-        let path = PathBuf::from(&record.path);
-        authorize_path(&state, &path)?;
-        let file = record.name.clone();
-        let _ = app.emit("analysis-progress", AnalysisProgress { current: index + 1, total, file: file.clone(), status: "分析中".into() });
-        match cached_analysis(&state, &record.sha256, &settings.model, settings.analysis_max_side)? {
-            Some(result) => {
-                record.analysis = Some(result);
-                let _ = app.emit("analysis-progress", AnalysisProgress { current: index + 1, total, file, status: "已使用缓存".into() });
-            }
-            None => match ask_ollama(record, &settings) {
-                Ok(result) => {
-                    save_cached_analysis(&state, &record.sha256, &settings, &result)?;
-                    record.analysis = Some(result);
-                }
-                Err(error) => record.error = Some(error),
-            },
-        }
+        *control = AnalysisControl::Running;
     }
-    Ok(records)
+
+    let worker_state = state.inner().clone();
+    std::thread::spawn(move || {
+        let _reset_when_finished = AnalysisRunGuard { state: &worker_state };
+        let outcome = analyze_images_impl(app.clone(), &worker_state, records, settings);
+        let cancelled = worker_state
+            .analysis_control
+            .0
+            .lock()
+            .map(|control| *control == AnalysisControl::Cancelled)
+            .unwrap_or(false);
+        let finished = match outcome {
+            Ok(records) => AnalysisFinished {
+                records,
+                cancelled,
+                error: None,
+            },
+            Err(error) => AnalysisFinished {
+                records: Vec::new(),
+                cancelled,
+                error: Some(error),
+            },
+        };
+        let _ = app.emit("analysis-finished", finished);
+    });
+    Ok(())
 }
 
 fn resolution_bucket(width: u32, height: u32) -> &'static str {
@@ -501,13 +744,21 @@ fn collection_name(analysis: &AnalysisResult, count: usize) -> String {
 }
 
 #[tauri::command]
+fn default_output_directory(state: State<AppState>, source_root: String) -> Result<String, String> {
+    let source = authorize_path(&state, Path::new(&source_root))?;
+    if !source.is_dir() {
+        return Err("图片来源目录无效。".into());
+    }
+    Ok(source.join("已分类").to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn build_organize_plan(
     state: State<AppState>,
     records: Vec<ImageRecord>,
     target_root: String,
 ) -> Result<Vec<OrganizePlanItem>, String> {
-    let root = PathBuf::from(target_root).canonicalize().map_err(app_error)?;
-    authorize_path(&state, &root)?;
+    let root = authorize_path(&state, Path::new(&target_root))?;
     let mut groups: HashMap<String, usize> = HashMap::new();
     for record in &records {
         if let Some(analysis) = &record.analysis {
@@ -518,8 +769,7 @@ fn build_organize_plan(
     let mut plans = Vec::new();
     for record in records {
         let Some(mut analysis) = record.analysis else { continue };
-        let source = PathBuf::from(&record.path);
-        authorize_path(&state, &source)?;
+        let source = authorize_path(&state, Path::new(&record.path))?;
         let category = sanitize_component(&analysis.category, "其他");
         let bucket = resolution_bucket(record.width, record.height).to_string();
         let grouped = collection_name(&analysis, *groups.get(&collection_key(&analysis)).unwrap_or(&0));
@@ -547,15 +797,20 @@ fn build_organize_plan(
     Ok(plans)
 }
 
+fn copy_then_remove(source: &Path, target: &Path) -> Result<(), String> {
+    fs::copy(source, target).map_err(app_error)?;
+    fs::remove_file(source).map_err(app_error)
+}
+
 fn move_file(source: &Path, target: &Path) -> Result<(), String> {
+    if target.exists() {
+        return Err("目标文件已存在，未覆盖。".into());
+    }
     let parent = target.parent().ok_or_else(|| "无效的目标路径。".to_string())?;
     fs::create_dir_all(parent).map_err(app_error)?;
     match fs::rename(source, target) {
         Ok(()) => Ok(()),
-        Err(_) => {
-            fs::copy(source, target).map_err(app_error)?;
-            fs::remove_file(source).map_err(app_error)
-        }
+        Err(_) => copy_then_remove(source, target),
     }
 }
 
@@ -582,17 +837,15 @@ fn execute_plan(state: State<AppState>, plans: Vec<OrganizePlanItem>) -> Result<
     if selected.is_empty() { return Err("请至少选择一张图片。".into()); }
     let mut batch = BatchOperation { id: Uuid::new_v4().to_string(), created_at: Local::now().to_rfc3339(), items: Vec::new() };
     for plan in selected {
-        let source = PathBuf::from(&plan.source);
-        let target = PathBuf::from(&plan.target);
-        authorize_path(&state, &source)?;
-        authorize_path(&state, &target)?;
+        let source = authorize_path(&state, Path::new(&plan.source))?;
+        let target = authorize_path(&state, Path::new(&plan.target))?;
         if target.exists() {
-            batch.items.push(OperationItem { source: plan.source, target: plan.target, moved: false, undo_error: Some("目标文件已存在，未覆盖。".into()) });
+            batch.items.push(OperationItem { source: source.to_string_lossy().to_string(), target: target.to_string_lossy().to_string(), moved: false, undo_error: Some("目标文件已存在，未覆盖。".into()) });
             continue;
         }
         match move_file(&source, &target) {
-            Ok(()) => batch.items.push(OperationItem { source: plan.source, target: plan.target, moved: true, undo_error: None }),
-            Err(error) => batch.items.push(OperationItem { source: plan.source, target: plan.target, moved: false, undo_error: Some(error) }),
+            Ok(()) => batch.items.push(OperationItem { source: source.to_string_lossy().to_string(), target: target.to_string_lossy().to_string(), moved: true, undo_error: None }),
+            Err(error) => batch.items.push(OperationItem { source: source.to_string_lossy().to_string(), target: target.to_string_lossy().to_string(), moved: false, undo_error: Some(error) }),
         }
     }
     save_operation(&state, &batch)?;
@@ -640,8 +893,8 @@ fn undo_batch(state: State<AppState>, batch_id: String) -> Result<BatchOperation
     let batch = read_batch(&connection, &batch_id, created_at)?;
     for item in &batch.items {
         if !item.moved { continue; }
-        let source = PathBuf::from(&item.source);
-        let target = PathBuf::from(&item.target);
+        let source = authorize_path(&state, Path::new(&item.source))?;
+        let target = authorize_path(&state, Path::new(&item.target))?;
         let outcome = if !target.exists() {
             Err("目标文件不存在，无法撤销。".to_string())
         } else if source.exists() {
@@ -672,10 +925,10 @@ fn compare_duplicates(
 ) -> Result<Vec<DuplicateMatch>, String> {
     let left_root = PathBuf::from(left_root).canonicalize().map_err(app_error)?;
     let right_root = PathBuf::from(right_root).canonicalize().map_err(app_error)?;
-    authorize_path(&state, &left_root)?;
-    authorize_path(&state, &right_root)?;
-    let left = scan_directory_impl(&left_root)?;
-    let right = scan_directory_impl(&right_root)?;
+    let left_root = authorize_path(&state, &left_root)?;
+    let right_root = authorize_path(&state, &right_root)?;
+    let left = scan_directory_impl(&left_root, None)?;
+    let right = scan_directory_impl(&right_root, None)?;
     let mut matches = Vec::new();
     for first in &left {
         for second in &right {
@@ -698,7 +951,11 @@ pub fn run() {
             fs::create_dir_all(&data_dir)?;
             let db_path = data_dir.join("image-lab.sqlite3");
             init_db(&db_path).map_err(|error| std::io::Error::other(error))?;
-            app.manage(AppState { db_path, roots: Mutex::new(Vec::new()), cancelled: Mutex::new(false) });
+            app.manage(AppState {
+                db_path,
+                roots: Arc::new(Mutex::new(Vec::new())),
+                analysis_control: Arc::new((Mutex::new(AnalysisControl::Idle), Condvar::new())),
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -707,8 +964,13 @@ pub fn run() {
             get_settings,
             save_settings,
             list_ollama_models,
+            image_preview,
             analyze_images,
+            get_analysis_status,
             cancel_analysis,
+            pause_analysis,
+            resume_analysis,
+            default_output_directory,
             build_organize_plan,
             execute_plan,
             list_history,
@@ -722,6 +984,12 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_directory(label: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("ollama-image-lab-{label}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        directory
+    }
 
     #[test]
     fn buckets_follow_longest_side() {
@@ -740,5 +1008,54 @@ mod tests {
     fn hash_similarity_is_a_percentage() {
         assert_eq!(similarity("ffffffffffffffff", "ffffffffffffffff"), 100.0);
         assert_eq!(similarity("0000000000000000", "ffffffffffffffff"), 0.0);
+    }
+
+    #[test]
+    fn authorization_rejects_parent_path_escape() {
+        let base = test_directory("authorization");
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let state = AppState {
+            db_path: base.join("test.sqlite3"),
+            roots: Arc::new(Mutex::new(vec![allowed.canonicalize().unwrap()])),
+            analysis_control: Arc::new((Mutex::new(AnalysisControl::Idle), Condvar::new())),
+        };
+
+        assert!(authorize_path(&state, &allowed.join("future-file.jpg")).is_ok());
+        assert!(authorize_path(&state, &allowed.join("..").join("outside").join("escape.jpg")).is_err());
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn move_refuses_existing_target_without_touching_source() {
+        let base = test_directory("collision");
+        let source = base.join("source.jpg");
+        let target = base.join("target.jpg");
+        fs::write(&source, b"source").unwrap();
+        fs::write(&target, b"target").unwrap();
+
+        assert!(move_file(&source, &target).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"source");
+        assert_eq!(fs::read(&target).unwrap(), b"target");
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn copy_fallback_preserves_contents_and_removes_source() {
+        let base = test_directory("fallback");
+        let source = base.join("source.jpg");
+        let target = base.join("nested").join("target.jpg");
+        fs::write(&source, b"image-bytes").unwrap();
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+
+        copy_then_remove(&source, &target).unwrap();
+        assert!(!source.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"image-bytes");
+
+        fs::remove_dir_all(base).unwrap();
     }
 }

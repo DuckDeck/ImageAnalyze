@@ -1,18 +1,22 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
-import { convertFileSrc } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { api } from './api'
 import type { AppSettings, BatchOperation, DuplicateMatch, ImageRecord, OrganizePlanItem } from './types'
 
 type Page = 'organize' | 'duplicates' | 'history' | 'settings'
 type Progress = { current: number; total: number; file: string; status: string }
+type ScanProgress = { processed: number; found: number; file: string; status: string }
+type AnalysisMode = 'idle' | 'running' | 'pausing' | 'paused' | 'cancelling'
+type AnalysisRecordUpdate = { record: ImageRecord; current: number; total: number }
+type AnalysisFinished = { records: ImageRecord[]; cancelled: boolean; error: string | null }
 
 const page = ref<Page>('organize')
 const sourceRoot = ref('')
 const targetRoot = ref('')
 const records = ref<ImageRecord[]>([])
+const previews = ref<Record<string, string>>({})
 const plans = ref<OrganizePlanItem[]>([])
 const models = ref<string[]>([])
 const history = ref<BatchOperation[]>([])
@@ -20,9 +24,11 @@ const leftRoot = ref('')
 const rightRoot = ref('')
 const duplicates = ref<DuplicateMatch[]>([])
 const progress = ref<Progress | null>(null)
+const scanProgress = ref<ScanProgress | null>(null)
 const error = ref('')
 const message = ref('')
 const working = ref(false)
+const analysisMode = ref<AnalysisMode>('idle')
 const settings = reactive<AppSettings>({
   ollama_url: 'http://127.0.0.1:11434',
   model: 'qwen2.5vl:3b',
@@ -31,14 +37,24 @@ const settings = reactive<AppSettings>({
   duplicate_threshold: 90
 })
 let removeProgressListener: UnlistenFn | undefined
+let removeRecordListener: UnlistenFn | undefined
+let removeScanListener: UnlistenFn | undefined
+let removeFinishedListener: UnlistenFn | undefined
 
 const analyzedCount = computed(() => records.value.filter(item => item.analysis).length)
 const selectedPlanCount = computed(() => plans.value.filter(item => item.selected).length)
 const selectedPlanTotal = computed(() => plans.value.filter(item => item.selected).length)
 const pageTitle = computed(() => ({ organize: '图片整理', duplicates: '重复检测', history: '历史记录', settings: '设置' })[page.value])
 
-function imageUrl(path: string) {
-  return convertFileSrc(path)
+async function loadPreviews(items: ImageRecord[]) {
+  for (const item of items) {
+    if (previews.value[item.path]) continue
+    try {
+      previews.value[item.path] = await api.imagePreview(item.path)
+    } catch {
+      previews.value[item.path] = ''
+    }
+  }
 }
 
 function clearNotice() {
@@ -58,51 +74,90 @@ async function pickDirectory(target: 'source' | 'target' | 'left' | 'right') {
 }
 
 async function scan() {
-  if (!sourceRoot.value) return
+  if (!sourceRoot.value || working.value) return
   clearNotice()
   working.value = true
+  scanProgress.value = { processed: 0, found: 0, file: '', status: '准备扫描' }
   try {
     records.value = await api.scanDirectory(sourceRoot.value)
+    previews.value = {}
+    void loadPreviews(records.value)
     plans.value = []
     message.value = `已找到 ${records.value.length} 张可处理图片。`
   } catch (cause) {
     error.value = String(cause)
   } finally {
     working.value = false
+    scanProgress.value = null
   }
 }
 
 async function analyze() {
   if (!records.value.length) return
+  if (working.value) {
+    message.value = '请等待当前扫描或其他操作结束后再开始分析。'
+    return
+  }
+  if (analysisMode.value !== 'idle') {
+    message.value = '当前分析任务尚未结束，请先继续或取消。'
+    return
+  }
   clearNotice()
+  const backendStatus = await api.getAnalysisStatus()
+  if (backendStatus !== 'idle' && backendStatus !== 'cancelled') {
+    analysisMode.value = backendStatus === 'paused' ? 'paused' : 'running'
+    progress.value = { current: 0, total: records.value.filter(record => !record.analysis).length, file: '', status: '检测到未结束的后台任务' }
+    message.value = '检测到未结束的后台分析任务；可点击“取消”后重新开始。'
+    return
+  }
   working.value = true
-  progress.value = { current: 0, total: records.value.length, file: '', status: '准备中' }
+  analysisMode.value = 'running'
+  const pending = records.value.filter(record => !record.analysis).length
+  progress.value = { current: 0, total: pending, file: '', status: '准备中' }
   try {
-    records.value = await api.analyzeImages(records.value, { ...settings })
-    message.value = `识别完成：${analyzedCount.value}/${records.value.length} 张图片已获得分类结果。`
+    await api.analyzeImages(records.value, { ...settings })
+    message.value = '分析任务已在后台启动，正在准备首张图片。'
   } catch (cause) {
     error.value = String(cause)
-  } finally {
+    analysisMode.value = 'idle'
     working.value = false
     progress.value = null
   }
 }
 
+async function pauseAnalysis() {
+  if (analysisMode.value !== 'running') return
+  await api.pauseAnalysis()
+  analysisMode.value = 'pausing'
+  message.value = '将在当前图片识别结束后暂停队列。'
+}
+
+async function resumeAnalysis() {
+  if (analysisMode.value !== 'paused') return
+  await api.resumeAnalysis()
+  analysisMode.value = 'running'
+  message.value = '已继续分析队列。'
+}
+
 async function cancelAnalysis() {
+  if (analysisMode.value === 'idle' || analysisMode.value === 'cancelling') return
   await api.cancelAnalysis()
+  analysisMode.value = 'cancelling'
   message.value = '将在当前图片处理结束后停止队列。'
 }
 
 async function createPlan() {
-  if (!targetRoot.value) {
-    error.value = '请先选择整理后的目标根目录。'
+  if (!targetRoot.value && !sourceRoot.value) {
+    error.value = '请先选择图片来源目录。'
     return
   }
   clearNotice()
   working.value = true
   try {
+    const useDefaultTarget = !targetRoot.value
+    if (useDefaultTarget) targetRoot.value = await api.defaultOutputDirectory(sourceRoot.value)
     plans.value = await api.buildPlan(records.value, targetRoot.value)
-    message.value = `已生成 ${plans.value.length} 条整理预览；确认前不会改动原文件。`
+    message.value = `已生成 ${plans.value.length} 条整理预览${useDefaultTarget ? '；将保存到来源目录中的“已分类”文件夹' : ''}；确认前不会改动原文件。`
   } catch (cause) {
     error.value = String(cause)
   } finally {
@@ -137,6 +192,7 @@ async function compareDuplicates() {
   working.value = true
   try {
     duplicates.value = await api.compareDuplicates(leftRoot.value, rightRoot.value, settings.duplicate_threshold)
+    void loadPreviews(duplicates.value.flatMap(item => [item.left, item.right]))
     message.value = `发现 ${duplicates.value.length} 组重复或近似图片。`
   } catch (cause) {
     error.value = String(cause)
@@ -189,16 +245,50 @@ async function undo(batch: BatchOperation) {
 
 onMounted(async () => {
   try {
+    removeProgressListener = await listen<Progress>('analysis-progress', event => {
+      progress.value = event.payload
+      if (event.payload.status.startsWith('已暂停')) analysisMode.value = 'paused'
+    })
+    removeRecordListener = await listen<AnalysisRecordUpdate>('analysis-record', event => {
+      const index = records.value.findIndex(record => record.path === event.payload.record.path)
+      if (index >= 0) records.value[index] = event.payload.record
+    })
+    removeScanListener = await listen<ScanProgress>('scan-progress', event => {
+      scanProgress.value = event.payload
+    })
+    removeFinishedListener = await listen<AnalysisFinished>('analysis-finished', event => {
+      if (event.payload.records.length) records.value = event.payload.records
+      const wasCancelled = event.payload.cancelled
+      analysisMode.value = 'idle'
+      working.value = false
+      progress.value = null
+      if (event.payload.error) {
+        error.value = event.payload.error
+      } else if (wasCancelled) {
+        message.value = `已取消队列；已保留 ${analyzedCount.value} 张已完成的识别结果。`
+      } else {
+        message.value = `本轮识别结束：${analyzedCount.value}/${records.value.length} 张图片已获得分类结果。`
+      }
+    })
     Object.assign(settings, await api.getSettings())
     await loadModels()
     await loadHistory()
-    removeProgressListener = await listen<Progress>('analysis-progress', event => { progress.value = event.payload })
+    const backendStatus = await api.getAnalysisStatus()
+    if (backendStatus !== 'idle' && backendStatus !== 'cancelled') {
+      analysisMode.value = backendStatus === 'paused' ? 'paused' : 'running'
+      message.value = '检测到上次未结束的后台分析任务；可在分析进度卡中取消后重新开始。'
+    }
   } catch (cause) {
     error.value = String(cause)
   }
 })
 
-onBeforeUnmount(() => removeProgressListener?.())
+onBeforeUnmount(() => {
+  removeProgressListener?.()
+  removeRecordListener?.()
+  removeScanListener?.()
+  removeFinishedListener?.()
+})
 </script>
 
 <template>
@@ -227,22 +317,34 @@ onBeforeUnmount(() => removeProgressListener?.())
         <div class="card toolbar-card">
           <div class="path-picker"><label>图片来源目录</label><button class="path" @click="pickDirectory('source')">{{ sourceRoot || '选择要整理的文件夹' }}</button></div>
           <button class="secondary" :disabled="!sourceRoot || working" @click="scan">扫描图片</button>
-          <div class="path-picker"><label>整理目标根目录</label><button class="path" @click="pickDirectory('target')">{{ targetRoot || '选择输出目录' }}</button></div>
-          <button class="primary" :disabled="!records.length || working" @click="analyze">使用 Ollama 分析</button>
+          <div class="path-picker"><label>整理目标根目录（可选）</label><button class="path" @click="pickDirectory('target')">{{ targetRoot || '默认：来源目录/已分类' }}</button></div>
+          <button class="primary" :disabled="!records.some(record => !record.analysis) || working" @click="analyze">使用 Ollama 分析</button>
+        </div>
+
+        <div v-if="scanProgress" class="card scan-card">
+          <div><strong>{{ scanProgress.status }}</strong><span>{{ scanProgress.file }}</span></div>
+          <span>已检查 {{ scanProgress.processed }} 个候选文件，已加入 {{ scanProgress.found }} 张图片</span>
         </div>
 
         <div v-if="progress" class="card progress-card">
           <div><strong>{{ progress.status }}</strong><span>{{ progress.file }}</span></div>
           <progress :value="progress.current" :max="progress.total"></progress>
           <span>{{ progress.current }} / {{ progress.total }}</span>
-          <button class="quiet" @click="cancelAnalysis">停止队列</button>
+          <div class="analysis-controls">
+            <button v-if="analysisMode === 'running'" class="quiet" @click="pauseAnalysis">暂停</button>
+            <button v-else-if="analysisMode === 'paused'" class="quiet" @click="resumeAnalysis">继续</button>
+            <span v-else-if="analysisMode === 'pausing'" class="control-note">正在暂停…</span>
+            <span v-else-if="analysisMode === 'cancelling'" class="control-note">正在取消…</span>
+            <button class="quiet cancel" :disabled="analysisMode === 'cancelling'" @click="cancelAnalysis">取消</button>
+          </div>
         </div>
 
         <div class="section-heading"><div><h2>图片库</h2><p>{{ records.length }} 张图片 · 已分析 {{ analyzedCount }} 张</p></div><button class="secondary" :disabled="!analyzedCount || working" @click="createPlan">生成整理预览</button></div>
         <div v-if="!records.length" class="empty">选择来源目录并扫描后，图片会显示在这里。</div>
         <div v-else class="image-grid">
           <article v-for="record in records" :key="record.path" class="image-card">
-            <img :src="imageUrl(record.path)" :alt="record.name" />
+            <img v-if="previews[record.path]" :src="previews[record.path]" :alt="record.name" />
+            <div v-else class="image-placeholder">读取预览中…</div>
             <div class="image-info"><strong :title="record.name">{{ record.name }}</strong><span>{{ record.width }} × {{ record.height }} · {{ (record.size_bytes / 1024 / 1024).toFixed(1) }} MB</span>
               <template v-if="record.analysis"><b>{{ record.analysis.category }}</b><p>{{ record.analysis.summary }}</p><div class="tags"><i v-for="tag in record.analysis.tags.slice(0, 3)" :key="tag">{{ tag }}</i></div></template>
               <p v-else-if="record.error" class="failed">{{ record.error }}</p><p v-else>等待分析</p>
@@ -261,7 +363,7 @@ onBeforeUnmount(() => removeProgressListener?.())
       <section v-else-if="page === 'duplicates'" class="page-stack">
         <div class="card duplicate-controls"><div class="path-picker"><label>目录 A</label><button class="path" @click="pickDirectory('left')">{{ leftRoot || '选择第一个目录' }}</button></div><div class="path-picker"><label>目录 B</label><button class="path" @click="pickDirectory('right')">{{ rightRoot || '选择第二个目录' }}</button></div><label class="threshold">近似阈值 <input v-model.number="settings.duplicate_threshold" type="range" min="50" max="100" /> {{ settings.duplicate_threshold }}%</label><button class="primary" :disabled="working" @click="compareDuplicates">开始比较</button></div>
         <div v-if="!duplicates.length" class="empty">选择两个目录后，将显示完全重复或视觉近似的跨目录图片对。</div>
-        <div v-else class="duplicate-list"><article v-for="match in duplicates" :key="`${match.left.path}-${match.right.path}`" class="card duplicate-pair"><img :src="imageUrl(match.left.path)" :alt="match.left.name" /><div><span class="match-score" :class="{ exact: match.exact }">{{ match.exact ? '完全相同' : `${match.similarity}% 相似` }}</span><p>{{ match.left.name }}</p><small>{{ match.left.path }}</small></div><span class="compare-arrow">↔</span><div><p>{{ match.right.name }}</p><small>{{ match.right.path }}</small></div><img :src="imageUrl(match.right.path)" :alt="match.right.name" /></article></div>
+        <div v-else class="duplicate-list"><article v-for="match in duplicates" :key="`${match.left.path}-${match.right.path}`" class="card duplicate-pair"><img v-if="previews[match.left.path]" :src="previews[match.left.path]" :alt="match.left.name" /><div v-else class="duplicate-placeholder">读取中</div><div><span class="match-score" :class="{ exact: match.exact }">{{ match.exact ? '完全相同' : `${match.similarity}% 相似` }}</span><p>{{ match.left.name }}</p><small>{{ match.left.path }}</small></div><span class="compare-arrow">↔</span><div><p>{{ match.right.name }}</p><small>{{ match.right.path }}</small></div><img v-if="previews[match.right.path]" :src="previews[match.right.path]" :alt="match.right.name" /><div v-else class="duplicate-placeholder">读取中</div></article></div>
       </section>
 
       <section v-else-if="page === 'history'" class="page-stack">
