@@ -1,6 +1,5 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use chrono::{DateTime, Local};
-use exif::{In, Tag};
 use image::{imageops::FilterType, DynamicImage, ImageFormat, ImageReader, Limits};
 use reqwest::blocking::Client;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -10,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{BufReader, Cursor, Read},
+    io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     time::Duration,
@@ -28,6 +27,7 @@ struct AppState {
     db_path: PathBuf,
     roots: Arc<Mutex<Vec<PathBuf>>>,
     analysis_control: Arc<(Mutex<AnalysisControl>, Condvar)>,
+    preview_cache: Arc<Mutex<HashMap<String, String>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -254,7 +254,7 @@ fn local_time(time: std::time::SystemTime) -> String {
     DateTime::<Local>::from(time).to_rfc3339()
 }
 
-fn scan_image(path: &Path) -> Result<ImageRecord, String> {
+fn scan_image(path: &Path, include_perceptual_hash: bool) -> Result<ImageRecord, String> {
     let metadata = fs::metadata(path).map_err(app_error)?;
     let (width, height) = image::image_dimensions(path).map_err(app_error)?;
     let name = path.file_name().and_then(|value| value.to_str()).unwrap_or_default().to_string();
@@ -268,16 +268,22 @@ fn scan_image(path: &Path) -> Result<ImageRecord, String> {
         height,
         modified_at: metadata.modified().map(local_time).unwrap_or_default(),
         sha256: sha256_file(path)?,
-        perceptual_hash: dhash_file(path).unwrap_or_default(),
+        perceptual_hash: if include_perceptual_hash { dhash_file(path).unwrap_or_default() } else { String::new() },
         analysis: None,
         error: None,
     })
 }
 
-fn scan_directory_impl(root: &Path, app: Option<&AppHandle>) -> Result<Vec<ImageRecord>, String> {
+fn scan_directory_impl(root: &Path, app: Option<&AppHandle>, include_perceptual_hash: bool) -> Result<Vec<ImageRecord>, String> {
     let mut records = Vec::new();
     let mut processed = 0;
-    for entry in WalkDir::new(root).follow_links(false).into_iter().filter_map(Result::ok) {
+    let organized_root = root.join("已分类");
+    for entry in WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| entry.path() != organized_root)
+        .filter_map(Result::ok)
+    {
         let path = entry.path();
         if !entry.file_type().is_file() || !is_image(path) {
             continue;
@@ -295,7 +301,7 @@ fn scan_directory_impl(root: &Path, app: Option<&AppHandle>) -> Result<Vec<Image
                 },
             );
         }
-        match scan_image(path) {
+        match scan_image(path, include_perceptual_hash) {
             Ok(record) => records.push(record),
             Err(_) => continue,
         }
@@ -385,7 +391,7 @@ async fn scan_directory(
 ) -> Result<Vec<ImageRecord>, String> {
     let root = PathBuf::from(path).canonicalize().map_err(app_error)?;
     let root = authorize_path(&state, &root)?;
-    scan_directory_impl(&root, Some(&app))
+    scan_directory_impl(&root, Some(&app), false)
 }
 
 #[tauri::command]
@@ -467,10 +473,16 @@ fn thumbnail_base64(path: &Path, max_side: u32) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn image_preview(state: State<AppState>, path: String) -> Result<String, String> {
+async fn image_preview(state: State<'_, AppState>, path: String) -> Result<String, String> {
     let path = authorize_path(&state, Path::new(&path))?;
-    let image = thumbnail_base64(&path, 480)?;
-    Ok(format!("data:image/jpeg;base64,{image}"))
+    let key = path.to_string_lossy().to_string();
+    if let Some(preview) = state.preview_cache.lock().map_err(app_error)?.get(&key).cloned() {
+        return Ok(preview);
+    }
+    let image = thumbnail_base64(&path, 320)?;
+    let preview = format!("data:image/jpeg;base64,{image}");
+    state.preview_cache.lock().map_err(app_error)?.insert(key, preview.clone());
+    Ok(preview)
 }
 
 fn cached_analysis(state: &AppState, hash: &str, model: &str, max_side: u32) -> Result<Option<AnalysisResult>, String> {
@@ -504,9 +516,22 @@ fn save_cached_analysis(state: &AppState, hash: &str, settings: &AppSettings, re
     Ok(())
 }
 
+fn refine_category(mut result: AnalysisResult, settings: &AppSettings) -> AnalysisResult {
+    let female_category = settings.categories.iter().find(|category| category.trim() == "女性");
+    if result.category.trim() != "人物" || female_category.is_none() {
+        return result;
+    }
+    let mut evidence = vec![result.title.as_str(), result.summary.as_str(), result.theme.as_str(), result.scene.as_str()];
+    evidence.extend(result.tags.iter().map(String::as_str));
+    if evidence.iter().any(|value| ["女性", "女子", "女孩", "女人", "美女", "女士", "女孩子"].iter().any(|word| value.contains(word))) {
+        result.category = female_category.unwrap().clone();
+    }
+    result
+}
+
 fn ask_ollama(record: &ImageRecord, settings: &AppSettings) -> Result<AnalysisResult, String> {
     let image = thumbnail_base64(Path::new(&record.path), settings.analysis_max_side)?;
-    let prompt = "分析这张图片的可见内容，用简体中文返回结果。不要猜测人物身份、地点或拍摄时间；看不清的文字不要编造。标题和建议文件名应简洁，文件名不含扩展名或路径字符。theme、scene、style 使用简短且稳定的中文词组，便于同类图片归集。严格遵循 JSON Schema，不要输出 Markdown。";
+    let prompt = "分析这张图片的可见内容，用简体中文返回结果。不要猜测人物身份、地点或拍摄时间；看不清的文字不要编造。若候选分类中存在“女性”，且图片主体为女性、女孩、女士或美女，必须选“女性”而不是“人物”；“人物”仅用于性别无法确定或不适合细分的情况。标题和建议文件名应包含主体、环境和显著视觉特征，使用 8–24 个简体中文字符，便于日后检索；文件名不含扩展名或路径字符。theme、scene、style 使用简短且稳定的中文词组，便于同类图片归集。严格遵循 JSON Schema，不要输出 Markdown。";
     let payload = json!({
       "model": settings.model,
       "stream": false,
@@ -620,11 +645,12 @@ fn analyze_images_impl(
         let _ = app.emit("analysis-progress", AnalysisProgress { current: completed, total, file: file.clone(), status: "分析中".into() });
         match cached_analysis(&state, &record.sha256, &settings.model, settings.analysis_max_side)? {
             Some(result) => {
-                record.analysis = Some(result);
+                record.analysis = Some(refine_category(result, &settings));
                 record.error = None;
             }
             None => match ask_ollama(record, &settings) {
                 Ok(result) => {
+                    let result = refine_category(result, &settings);
                     save_cached_analysis(&state, &record.sha256, &settings, &result)?;
                     record.analysis = Some(result);
                     record.error = None;
@@ -698,7 +724,7 @@ fn resolution_bucket(width: u32, height: u32) -> &'static str {
         0..=1000 => "≤1000px",
         1001..=2000 => "1001–2000px",
         2001..=4000 => "2001–4000px",
-        _ => ">4000px",
+        _ => "4001px以上",
     }
 }
 
@@ -715,32 +741,86 @@ fn sanitize_component(value: &str, fallback: &str) -> String {
     if compact.is_empty() { fallback.to_string() } else { compact.chars().take(80).collect() }
 }
 
-fn capture_date(path: &Path) -> String {
-    if let Ok(file) = File::open(path) {
-        let mut reader = BufReader::new(file);
-        if let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) {
-            if let Some(field) = exif.get_field(Tag::DateTimeOriginal, In::PRIMARY) {
-                let value = field.display_value().with_unit(&exif).to_string();
-                if value.len() >= 10 {
-                    let digits: String = value.chars().filter(|character| character.is_ascii_digit()).take(8).collect();
-                    if digits.len() == 8 { return digits; }
-                }
+fn collection_candidates(analysis: &AnalysisResult) -> Vec<(String, String, usize)> {
+    let category = analysis.category.trim().to_lowercase();
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    for (kind, value, priority) in [
+        ("theme", analysis.theme.as_str(), 4usize),
+        ("scene", analysis.scene.as_str(), 3usize),
+        ("style", analysis.style.as_str(), 2usize),
+    ] {
+        let value = value.trim();
+        if value.is_empty() || matches!(value, "未知" | "其他" | "无") {
+            continue;
+        }
+        let key = format!("{category}|{kind}|{}", value.to_lowercase());
+        if seen.insert(key.clone()) {
+            candidates.push((key, value.to_string(), priority));
+        }
+    }
+    for tag in &analysis.tags {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            continue;
+        }
+        let key = format!("{category}|tag|{}", tag.to_lowercase());
+        if seen.insert(key.clone()) {
+            candidates.push((key, tag.to_string(), 1));
+        }
+    }
+    candidates
+}
+
+fn collection_assignments(records: &[ImageRecord]) -> HashMap<String, String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for record in records {
+        if let Some(analysis) = &record.analysis {
+            for (key, _, _) in collection_candidates(analysis) {
+                *counts.entry(key).or_default() += 1;
             }
         }
     }
-    fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .map(|time| DateTime::<Local>::from(time).format("%Y%m%d").to_string())
-        .unwrap_or_else(|_| Local::now().format("%Y%m%d").to_string())
-}
 
-fn collection_key(analysis: &AnalysisResult) -> String {
-    format!("{}|{}|{}|{}", analysis.category, analysis.theme, analysis.scene, analysis.style)
-}
+    let mut groups: HashMap<String, (String, Vec<(String, Vec<String>)>)> = HashMap::new();
+    for record in records {
+        let Some(analysis) = &record.analysis else { continue };
+        let choice = collection_candidates(analysis)
+            .into_iter()
+            .filter(|(key, _, _)| counts.get(key).copied().unwrap_or_default() >= 2)
+            .max_by_key(|(key, _, priority)| (counts.get(key).copied().unwrap_or_default(), *priority));
+        if let Some((key, fallback_name, _)) = choice {
+            groups
+                .entry(key)
+                .or_insert_with(|| (fallback_name, Vec::new()))
+                .1
+                .push((record.path.clone(), analysis.tags.clone()));
+        }
+    }
 
-fn collection_name(analysis: &AnalysisResult, count: usize) -> String {
-    if count < 2 { return "未归集".into(); }
-    analysis.tags.first().map(|tag| sanitize_component(tag, "图片集合")).unwrap_or_else(|| "图片集合".into())
+    let mut assignments = HashMap::new();
+    for (_, (fallback_name, members)) in groups {
+        let mut tag_counts: HashMap<String, usize> = HashMap::new();
+        for (_, tags) in &members {
+            let mut seen_tags = HashSet::new();
+            for tag in tags {
+                let tag = tag.trim();
+                if !tag.is_empty() && seen_tags.insert(tag.to_lowercase()) {
+                    *tag_counts.entry(tag.to_string()).or_default() += 1;
+                }
+            }
+        }
+        let collection = tag_counts
+            .into_iter()
+            .filter(|(_, count)| *count >= 2)
+            .max_by_key(|(_, count)| *count)
+            .map(|(tag, _)| tag)
+            .unwrap_or(fallback_name);
+        for (path, _) in members {
+            assignments.insert(path, collection.clone());
+        }
+    }
+    assignments
 }
 
 #[tauri::command]
@@ -752,6 +832,31 @@ fn default_output_directory(state: State<AppState>, source_root: String) -> Resu
     Ok(source.join("已分类").to_string_lossy().to_string())
 }
 
+fn without_image_extension(value: &str) -> String {
+    let trimmed = value.trim();
+    let lower = trimmed.to_lowercase();
+    for extension in [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"] {
+        if lower.ends_with(extension) {
+            return trimmed[..trimmed.len() - extension.len()].trim_end().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn detailed_filename_description(analysis: &AnalysisResult) -> String {
+    let mut parts = Vec::new();
+    for value in [
+        without_image_extension(&analysis.suggested_filename),
+        analysis.theme.trim().to_string(),
+        analysis.scene.trim().to_string(),
+    ] {
+        if !value.is_empty() && !parts.iter().any(|part: &String| part == &value) {
+            parts.push(value);
+        }
+    }
+    parts.join("_")
+}
+
 #[tauri::command]
 fn build_organize_plan(
     state: State<AppState>,
@@ -759,28 +864,25 @@ fn build_organize_plan(
     target_root: String,
 ) -> Result<Vec<OrganizePlanItem>, String> {
     let root = authorize_path(&state, Path::new(&target_root))?;
-    let mut groups: HashMap<String, usize> = HashMap::new();
-    for record in &records {
-        if let Some(analysis) = &record.analysis {
-            *groups.entry(collection_key(analysis)).or_default() += 1;
-        }
-    }
+    let collections = collection_assignments(&records);
     let mut reserved = HashSet::new();
     let mut plans = Vec::new();
     for record in records {
+        let record_path = record.path.clone();
         let Some(mut analysis) = record.analysis else { continue };
-        let source = authorize_path(&state, Path::new(&record.path))?;
+        authorize_path(&state, Path::new(&record.path))?;
         let category = sanitize_component(&analysis.category, "其他");
         let bucket = resolution_bucket(record.width, record.height).to_string();
-        let grouped = collection_name(&analysis, *groups.get(&collection_key(&analysis)).unwrap_or(&0));
+        let grouped = collections.get(&record_path).cloned().unwrap_or_else(|| "未归集".into());
         let collection = sanitize_component(analysis.collection.take().as_deref().unwrap_or(&grouped), "未归集");
-        let title = sanitize_component(&analysis.suggested_filename, "未命名图片");
+        let title = sanitize_component(&detailed_filename_description(&analysis), "未命名图片");
         let extension = sanitize_component(&record.extension, "jpg");
-        let filename_base = format!("{}_{}_{}", capture_date(&source), category, title);
+        let filename_base = format!("{}_{}", category, title);
         let mut sequence = 0usize;
         let target = loop {
             let suffix = if sequence == 0 { String::new() } else { format!("-{sequence}") };
-            let candidate = root.join(&category).join(&bucket).join(&collection).join(format!("{filename_base}{suffix}.{extension}"));
+            let directory = if collection == "未归集" { root.join(&category) } else { root.join(&category).join(&collection) };
+            let candidate = directory.join(format!("{filename_base}{suffix}.{extension}"));
             if !candidate.exists() && reserved.insert(candidate.clone()) { break candidate; }
             sequence += 1;
         };
@@ -927,8 +1029,8 @@ fn compare_duplicates(
     let right_root = PathBuf::from(right_root).canonicalize().map_err(app_error)?;
     let left_root = authorize_path(&state, &left_root)?;
     let right_root = authorize_path(&state, &right_root)?;
-    let left = scan_directory_impl(&left_root, None)?;
-    let right = scan_directory_impl(&right_root, None)?;
+    let left = scan_directory_impl(&left_root, None, true)?;
+    let right = scan_directory_impl(&right_root, None, true)?;
     let mut matches = Vec::new();
     for first in &left {
         for second in &right {
@@ -955,6 +1057,7 @@ pub fn run() {
                 db_path,
                 roots: Arc::new(Mutex::new(Vec::new())),
                 analysis_control: Arc::new((Mutex::new(AnalysisControl::Idle), Condvar::new())),
+                preview_cache: Arc::new(Mutex::new(HashMap::new())),
             });
             Ok(())
         })
@@ -995,13 +1098,21 @@ mod tests {
     fn buckets_follow_longest_side() {
         assert_eq!(resolution_bucket(1000, 800), "≤1000px");
         assert_eq!(resolution_bucket(1001, 300), "1001–2000px");
-        assert_eq!(resolution_bucket(4001, 2000), ">4000px");
+        assert_eq!(resolution_bucket(4001, 2000), "4001px以上");
     }
 
     #[test]
     fn file_names_are_safe() {
         assert_eq!(sanitize_component("a/b:*?", "fallback"), "a-b");
         assert_eq!(sanitize_component("...", "fallback"), "fallback");
+        assert_eq!(without_image_extension("风景.jpg"), "风景");
+        let analysis = AnalysisResult {
+            suggested_filename: "山峰日落.jpg".into(),
+            theme: "自然风光".into(),
+            scene: "山地日落".into(),
+            ..Default::default()
+        };
+        assert_eq!(detailed_filename_description(&analysis), "山峰日落_自然风光_山地日落");
     }
 
     #[test]
@@ -1021,6 +1132,7 @@ mod tests {
             db_path: base.join("test.sqlite3"),
             roots: Arc::new(Mutex::new(vec![allowed.canonicalize().unwrap()])),
             analysis_control: Arc::new((Mutex::new(AnalysisControl::Idle), Condvar::new())),
+            preview_cache: Arc::new(Mutex::new(HashMap::new())),
         };
 
         assert!(authorize_path(&state, &allowed.join("future-file.jpg")).is_ok());

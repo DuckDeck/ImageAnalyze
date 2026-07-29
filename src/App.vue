@@ -17,6 +17,7 @@ const sourceRoot = ref('')
 const targetRoot = ref('')
 const records = ref<ImageRecord[]>([])
 const previews = ref<Record<string, string>>({})
+const previewLimit = ref(30)
 const plans = ref<OrganizePlanItem[]>([])
 const models = ref<string[]>([])
 const history = ref<BatchOperation[]>([])
@@ -42,24 +43,35 @@ let removeScanListener: UnlistenFn | undefined
 let removeFinishedListener: UnlistenFn | undefined
 
 const analyzedCount = computed(() => records.value.filter(item => item.analysis).length)
+const visibleRecords = computed(() => records.value.slice(0, previewLimit.value))
 const selectedPlanCount = computed(() => plans.value.filter(item => item.selected).length)
 const selectedPlanTotal = computed(() => plans.value.filter(item => item.selected).length)
 const pageTitle = computed(() => ({ organize: '图片整理', duplicates: '重复检测', history: '历史记录', settings: '设置' })[page.value])
 
 async function loadPreviews(items: ImageRecord[]) {
-  for (const item of items) {
-    if (previews.value[item.path]) continue
-    try {
-      previews.value[item.path] = await api.imagePreview(item.path)
-    } catch {
-      previews.value[item.path] = ''
+  const queue = items.filter(item => previews.value[item.path] === undefined)
+  const loadNext = async () => {
+    while (queue.length) {
+      const item = queue.shift()
+      if (!item) return
+      try {
+        previews.value[item.path] = await api.imagePreview(item.path)
+      } catch {
+        previews.value[item.path] = ''
+      }
     }
   }
+  await Promise.all([loadNext(), loadNext()])
 }
 
 function clearNotice() {
   error.value = ''
   message.value = ''
+}
+
+function showMoreImages() {
+  previewLimit.value += 30
+  void loadPreviews(visibleRecords.value)
 }
 
 async function pickDirectory(target: 'source' | 'target' | 'left' | 'right') {
@@ -81,7 +93,8 @@ async function scan() {
   try {
     records.value = await api.scanDirectory(sourceRoot.value)
     previews.value = {}
-    void loadPreviews(records.value)
+    previewLimit.value = 30
+    void loadPreviews(visibleRecords.value)
     plans.value = []
     message.value = `已找到 ${records.value.length} 张可处理图片。`
   } catch (cause) {
@@ -339,10 +352,10 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="section-heading"><div><h2>图片库</h2><p>{{ records.length }} 张图片 · 已分析 {{ analyzedCount }} 张</p></div><button class="secondary" :disabled="!analyzedCount || working" @click="createPlan">生成整理预览</button></div>
+        <div class="section-heading"><div><h2>图片库</h2><p>{{ records.length }} 张图片 · 已分析 {{ analyzedCount }} 张 · 当前显示 {{ visibleRecords.length }} 张</p></div><div class="section-actions"><button v-if="visibleRecords.length < records.length" class="secondary" @click="showMoreImages">加载更多</button><button class="secondary" :disabled="!analyzedCount || working" @click="createPlan">生成整理预览</button></div></div>
         <div v-if="!records.length" class="empty">选择来源目录并扫描后，图片会显示在这里。</div>
         <div v-else class="image-grid">
-          <article v-for="record in records" :key="record.path" class="image-card">
+          <article v-for="record in visibleRecords" :key="record.path" class="image-card">
             <img v-if="previews[record.path]" :src="previews[record.path]" :alt="record.name" />
             <div v-else class="image-placeholder">读取预览中…</div>
             <div class="image-info"><strong :title="record.name">{{ record.name }}</strong><span>{{ record.width }} × {{ record.height }} · {{ (record.size_bytes / 1024 / 1024).toFixed(1) }} MB</span>
@@ -354,8 +367,8 @@ onBeforeUnmount(() => {
 
         <div v-if="plans.length" class="card plan-card">
           <div class="section-heading"><div><h2>整理预览</h2><p>仅在确认后移动文件；可在此直接修改目标路径与集合名称。</p></div><button class="primary" :disabled="working || !selectedPlanCount" @click="executePlan">确认移动 {{ selectedPlanTotal }} 张</button></div>
-          <div class="plan-table"><div class="plan-row header"><span>执行</span><span>分类 / 尺寸 / 集合</span><span>目标路径</span></div>
-            <div v-for="plan in plans" :key="plan.source" class="plan-row"><input v-model="plan.selected" type="checkbox" /><div><b>{{ plan.category }}</b><small>{{ plan.resolution_bucket }} · <input v-model="plan.collection" class="inline-input" /></small></div><input v-model="plan.target" class="target-input" /></div>
+          <div class="plan-table"><div class="plan-row header"><span>执行</span><span>分类 / 集合</span><span>目标路径</span></div>
+            <div v-for="plan in plans" :key="plan.source" class="plan-row"><input v-model="plan.selected" type="checkbox" /><div><b>{{ plan.category }}</b><small><input v-model="plan.collection" class="inline-input" /></small></div><input v-model="plan.target" class="target-input" /></div>
           </div>
         </div>
       </section>
