@@ -68,6 +68,7 @@ impl Drop for AnalysisRunGuard<'_> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct AnalysisResult {
     title: String,
     suggested_filename: String,
@@ -145,7 +146,10 @@ impl Default for AppSettings {
         Self {
             ollama_url: "http://127.0.0.1:11434".into(),
             model: "qwen2.5vl:3b".into(),
-            categories: DEFAULT_CATEGORIES.iter().map(|value| value.to_string()).collect(),
+            categories: DEFAULT_CATEGORIES
+                .iter()
+                .map(|value| value.to_string())
+                .collect(),
             analysis_max_side: 800,
             duplicate_threshold: 90.0,
         }
@@ -226,7 +230,10 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 
 fn dhash_file(path: &Path) -> Result<String, String> {
     let image = read_image_limited(path)?;
-    let gray = image.resize_exact(9, 8, FilterType::Triangle).grayscale().to_luma8();
+    let gray = image
+        .resize_exact(9, 8, FilterType::Triangle)
+        .grayscale()
+        .to_luma8();
     let mut hash = 0u64;
     for y in 0..8 {
         for x in 0..8 {
@@ -257,8 +264,16 @@ fn local_time(time: std::time::SystemTime) -> String {
 fn scan_image(path: &Path, include_perceptual_hash: bool) -> Result<ImageRecord, String> {
     let metadata = fs::metadata(path).map_err(app_error)?;
     let (width, height) = image::image_dimensions(path).map_err(app_error)?;
-    let name = path.file_name().and_then(|value| value.to_str()).unwrap_or_default().to_string();
-    let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     Ok(ImageRecord {
         path: path.to_string_lossy().to_string(),
         name,
@@ -268,13 +283,21 @@ fn scan_image(path: &Path, include_perceptual_hash: bool) -> Result<ImageRecord,
         height,
         modified_at: metadata.modified().map(local_time).unwrap_or_default(),
         sha256: sha256_file(path)?,
-        perceptual_hash: if include_perceptual_hash { dhash_file(path).unwrap_or_default() } else { String::new() },
+        perceptual_hash: if include_perceptual_hash {
+            dhash_file(path).unwrap_or_default()
+        } else {
+            String::new()
+        },
         analysis: None,
         error: None,
     })
 }
 
-fn scan_directory_impl(root: &Path, app: Option<&AppHandle>, include_perceptual_hash: bool) -> Result<Vec<ImageRecord>, String> {
+fn scan_directory_impl(
+    root: &Path,
+    app: Option<&AppHandle>,
+    include_perceptual_hash: bool,
+) -> Result<Vec<ImageRecord>, String> {
     let mut records = Vec::new();
     let mut processed = 0;
     let organized_root = root.join("已分类");
@@ -289,7 +312,11 @@ fn scan_directory_impl(root: &Path, app: Option<&AppHandle>, include_perceptual_
             continue;
         }
         processed += 1;
-        let file = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_string();
+        let file = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
         if let Some(app) = app {
             let _ = app.emit(
                 "scan-progress",
@@ -329,7 +356,9 @@ fn resolve_path(path: &Path) -> Result<PathBuf, String> {
             .file_name()
             .ok_or_else(|| "无法解析文件路径。".to_string())?;
         missing_components.push(component.to_os_string());
-        current = current.parent().ok_or_else(|| "无法解析文件路径。".to_string())?;
+        current = current
+            .parent()
+            .ok_or_else(|| "无法解析文件路径。".to_string())?;
     }
     let mut resolved = current.canonicalize().map_err(app_error)?;
     for component in missing_components.iter().rev() {
@@ -398,7 +427,11 @@ async fn scan_directory(
 fn get_settings(state: State<AppState>) -> Result<AppSettings, String> {
     let connection = open_db(&state.db_path)?;
     let value: Option<String> = connection
-        .query_row("SELECT value FROM settings WHERE key = 'app_settings'", [], |row| row.get(0))
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'app_settings'",
+            [],
+            |row| row.get(0),
+        )
         .optional()
         .map_err(app_error)?;
     value
@@ -476,16 +509,31 @@ fn thumbnail_base64(path: &Path, max_side: u32) -> Result<String, String> {
 async fn image_preview(state: State<'_, AppState>, path: String) -> Result<String, String> {
     let path = authorize_path(&state, Path::new(&path))?;
     let key = path.to_string_lossy().to_string();
-    if let Some(preview) = state.preview_cache.lock().map_err(app_error)?.get(&key).cloned() {
+    if let Some(preview) = state
+        .preview_cache
+        .lock()
+        .map_err(app_error)?
+        .get(&key)
+        .cloned()
+    {
         return Ok(preview);
     }
     let image = thumbnail_base64(&path, 320)?;
     let preview = format!("data:image/jpeg;base64,{image}");
-    state.preview_cache.lock().map_err(app_error)?.insert(key, preview.clone());
+    state
+        .preview_cache
+        .lock()
+        .map_err(app_error)?
+        .insert(key, preview.clone());
     Ok(preview)
 }
 
-fn cached_analysis(state: &AppState, hash: &str, model: &str, max_side: u32) -> Result<Option<AnalysisResult>, String> {
+fn cached_analysis(
+    state: &AppState,
+    hash: &str,
+    model: &str,
+    max_side: u32,
+) -> Result<Option<AnalysisResult>, String> {
     let connection = open_db(&state.db_path)?;
     let value: Option<String> = connection
         .query_row(
@@ -495,10 +543,17 @@ fn cached_analysis(state: &AppState, hash: &str, model: &str, max_side: u32) -> 
         )
         .optional()
         .map_err(app_error)?;
-    value.map(|json| serde_json::from_str(&json).map_err(app_error)).transpose()
+    value
+        .map(|json| serde_json::from_str(&json).map_err(app_error))
+        .transpose()
 }
 
-fn save_cached_analysis(state: &AppState, hash: &str, settings: &AppSettings, result: &AnalysisResult) -> Result<(), String> {
+fn save_cached_analysis(
+    state: &AppState,
+    hash: &str,
+    settings: &AppSettings,
+    result: &AnalysisResult,
+) -> Result<(), String> {
     let connection = open_db(&state.db_path)?;
     connection
         .execute(
@@ -517,45 +572,187 @@ fn save_cached_analysis(state: &AppState, hash: &str, settings: &AppSettings, re
 }
 
 fn refine_category(mut result: AnalysisResult, settings: &AppSettings) -> AnalysisResult {
-    let female_category = settings.categories.iter().find(|category| category.trim() == "女性");
+    let female_category = settings
+        .categories
+        .iter()
+        .find(|category| category.trim() == "女性");
     if result.category.trim() != "人物" || female_category.is_none() {
         return result;
     }
-    let mut evidence = vec![result.title.as_str(), result.summary.as_str(), result.theme.as_str(), result.scene.as_str()];
+    let mut evidence = vec![
+        result.title.as_str(),
+        result.summary.as_str(),
+        result.theme.as_str(),
+        result.scene.as_str(),
+    ];
     evidence.extend(result.tags.iter().map(String::as_str));
-    if evidence.iter().any(|value| ["女性", "女子", "女孩", "女人", "美女", "女士", "女孩子"].iter().any(|word| value.contains(word))) {
+    if evidence.iter().any(|value| {
+        ["女性", "女子", "女孩", "女人", "美女", "女士", "女孩子"]
+            .iter()
+            .any(|word| value.contains(word))
+    }) {
         result.category = female_category.unwrap().clone();
     }
     result
 }
 
+fn text_field(object: &serde_json::Map<String, serde_json::Value>, key: &str) -> String {
+    object
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+fn parse_analysis_content(content: &str, settings: &AppSettings) -> Result<AnalysisResult, String> {
+    let trimmed = content.trim();
+    let value = serde_json::from_str::<serde_json::Value>(trimmed)
+        .or_else(|_| {
+            let start = trimmed.find('{').ok_or_else(|| {
+                serde_json::Error::io(std::io::Error::other("missing JSON object"))
+            })?;
+            let end = trimmed.rfind('}').ok_or_else(|| {
+                serde_json::Error::io(std::io::Error::other("missing JSON object"))
+            })?;
+            serde_json::from_str::<serde_json::Value>(&trimmed[start..=end])
+        })
+        .map_err(|_| {
+            let snippet: String = trimmed.chars().take(160).collect();
+            format!("模型返回内容无法解析为 JSON（回复开头：{snippet}）")
+        })?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "模型返回的 JSON 不是对象。".to_string())?;
+    let title = text_field(object, "title");
+    let suggested_filename = text_field(object, "suggested_filename");
+    let tags = match object.get("tags") {
+        Some(serde_json::Value::Array(values)) => values
+            .iter()
+            .filter_map(|value| value.as_str())
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(serde_json::Value::String(value)) => value
+            .split(['，', ',', '、'])
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut result = AnalysisResult {
+        title: if title.is_empty() {
+            "未命名图片".into()
+        } else {
+            title.clone()
+        },
+        suggested_filename: if suggested_filename.is_empty() {
+            title
+        } else {
+            suggested_filename
+        },
+        category: text_field(object, "category"),
+        tags,
+        visible_text: text_field(object, "visible_text"),
+        summary: text_field(object, "summary"),
+        theme: text_field(object, "theme"),
+        scene: text_field(object, "scene"),
+        style: text_field(object, "style"),
+        confidence: object
+            .get("confidence")
+            .and_then(serde_json::Value::as_f64)
+            .or_else(|| {
+                object
+                    .get("confidence")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|value| value.parse().ok())
+            })
+            .unwrap_or(0.0),
+        collection: None,
+    };
+    if !settings
+        .categories
+        .iter()
+        .any(|category| category == &result.category)
+    {
+        result.category = settings
+            .categories
+            .iter()
+            .find(|category| category.as_str() == "其他")
+            .cloned()
+            .unwrap_or_else(|| "其他".into());
+    }
+    Ok(result)
+}
+
 fn ask_ollama(record: &ImageRecord, settings: &AppSettings) -> Result<AnalysisResult, String> {
     let image = thumbnail_base64(Path::new(&record.path), settings.analysis_max_side)?;
     let prompt = "分析这张图片的可见内容，用简体中文返回结果。不要猜测人物身份、地点或拍摄时间；看不清的文字不要编造。若候选分类中存在“女性”，且图片主体为女性、女孩、女士或美女，必须选“女性”而不是“人物”；“人物”仅用于性别无法确定或不适合细分的情况。标题和建议文件名应包含主体、环境和显著视觉特征，使用 8–24 个简体中文字符，便于日后检索；文件名不含扩展名或路径字符。theme、scene、style 使用简短且稳定的中文词组，便于同类图片归集。严格遵循 JSON Schema，不要输出 Markdown。";
-    let payload = json!({
-      "model": settings.model,
-      "stream": false,
-      "format": analysis_schema(&settings.categories),
-      "options": {"temperature": 0},
-      "messages": [{"role": "user", "content": prompt, "images": [image]}]
-    });
     let url = format!("{}/api/chat", settings.ollama_url.trim_end_matches('/'));
-    let response: serde_json::Value = Client::builder()
+    let formats = [
+        ("严格结构化输出", analysis_schema(&settings.categories)),
+        ("兼容 JSON 输出", json!("json")),
+    ];
+    let client = Client::builder()
         .timeout(Duration::from_secs(300))
         .build()
-        .map_err(app_error)?
-        .post(url)
-        .json(&payload)
-        .send()
-        .map_err(|_| "请求 Ollama 失败。请确认模型已加载且服务可用。".to_string())?
-        .error_for_status()
-        .map_err(app_error)?
-        .json()
         .map_err(app_error)?;
-    let content = response["message"]["content"]
-        .as_str()
-        .ok_or_else(|| "Ollama 没有返回识别内容。".to_string())?;
-    serde_json::from_str(content).map_err(|_| "模型返回的内容不是符合要求的 JSON。".to_string())
+    let mut failures = Vec::new();
+
+    for (mode, format) in formats {
+        let payload = json!({
+          "model": settings.model,
+          "stream": false,
+          "format": format,
+          "think": false,
+          "options": {"temperature": 0, "num_predict": 480},
+          "messages": [{"role": "user", "content": prompt, "images": [image]}]
+        });
+        let response = client
+            .post(&url)
+            .json(&payload)
+            .send()
+            .map_err(|_| "请求 Ollama 失败。请确认模型已加载且服务可用。".to_string())?
+            .error_for_status()
+            .map_err(app_error)?
+            .json::<serde_json::Value>()
+            .map_err(app_error)?;
+        // Qwen3-VL currently returns its JSON in `thinking` on some Ollama builds,
+        // even when `think` is disabled. Treat it as a compatibility fallback.
+        let content = response["message"]["content"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| response["message"]["thinking"].as_str())
+            .unwrap_or_default();
+        if content.trim().is_empty() {
+            let done = response["done"]
+                .as_bool()
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "缺失".into());
+            let reason = response["done_reason"].as_str().unwrap_or("缺失");
+            let detail = format!("{mode}：Ollama 返回空内容（done={done}，原因={reason}）");
+            eprintln!("图片分析 {mode} 失败：{detail}");
+            failures.push(detail);
+            continue;
+        }
+        match parse_analysis_content(content, settings) {
+            Ok(result) => return Ok(result),
+            Err(error) => {
+                eprintln!("图片分析 {mode} 失败：{error}");
+                failures.push(format!("{mode}：{error}"));
+            }
+        }
+    }
+    Err(format!(
+        "Ollama 连续两次未返回可用 JSON，已保留此图片供稍后重试。{}",
+        if failures.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", failures.join("；"))
+        }
+    ))
 }
 
 #[tauri::command]
@@ -622,7 +819,10 @@ fn analyze_images_impl(
     mut records: Vec<ImageRecord>,
     settings: AppSettings,
 ) -> Result<Vec<ImageRecord>, String> {
-    let total = records.iter().filter(|record| record.analysis.is_none()).count();
+    let total = records
+        .iter()
+        .filter(|record| record.analysis.is_none())
+        .count();
     let mut completed = 0;
     for record in records.iter_mut() {
         if record.analysis.is_some() {
@@ -642,8 +842,21 @@ fn analyze_images_impl(
         }
         authorize_path(&state, Path::new(&record.path))?;
         let file = record.name.clone();
-        let _ = app.emit("analysis-progress", AnalysisProgress { current: completed, total, file: file.clone(), status: "分析中".into() });
-        match cached_analysis(&state, &record.sha256, &settings.model, settings.analysis_max_side)? {
+        let _ = app.emit(
+            "analysis-progress",
+            AnalysisProgress {
+                current: completed,
+                total,
+                file: file.clone(),
+                status: "分析中".into(),
+            },
+        );
+        match cached_analysis(
+            &state,
+            &record.sha256,
+            &settings.model,
+            settings.analysis_max_side,
+        )? {
             Some(result) => {
                 record.analysis = Some(refine_category(result, &settings));
                 record.error = None;
@@ -668,9 +881,25 @@ fn analyze_images_impl(
             },
         );
         if record.error.is_some() {
-            let _ = app.emit("analysis-progress", AnalysisProgress { current: completed, total, file, status: "识别失败，继续下一张".into() });
+            let _ = app.emit(
+                "analysis-progress",
+                AnalysisProgress {
+                    current: completed,
+                    total,
+                    file,
+                    status: "识别失败，继续下一张".into(),
+                },
+            );
         } else if record.analysis.is_some() {
-            let _ = app.emit("analysis-progress", AnalysisProgress { current: completed, total, file, status: "已完成".into() });
+            let _ = app.emit(
+                "analysis-progress",
+                AnalysisProgress {
+                    current: completed,
+                    total,
+                    file,
+                    status: "已完成".into(),
+                },
+            );
         }
     }
     Ok(records)
@@ -694,7 +923,9 @@ fn analyze_images(
 
     let worker_state = state.inner().clone();
     std::thread::spawn(move || {
-        let _reset_when_finished = AnalysisRunGuard { state: &worker_state };
+        let _reset_when_finished = AnalysisRunGuard {
+            state: &worker_state,
+        };
         let outcome = analyze_images_impl(app.clone(), &worker_state, records, settings);
         let cancelled = worker_state
             .analysis_control
@@ -732,13 +963,23 @@ fn sanitize_component(value: &str, fallback: &str) -> String {
     let invalid = ['\\', '/', ':', '*', '?', '"', '<', '>', '|', '\0'];
     let compact = value
         .chars()
-        .map(|character| if invalid.contains(&character) || character.is_control() { '-' } else { character })
+        .map(|character| {
+            if invalid.contains(&character) || character.is_control() {
+                '-'
+            } else {
+                character
+            }
+        })
         .collect::<String>();
     let compact = compact.split_whitespace().collect::<Vec<_>>().join(" ");
     let compact = compact
         .trim_matches(|character: char| matches!(character, ' ' | '.' | '-'))
         .to_string();
-    if compact.is_empty() { fallback.to_string() } else { compact.chars().take(80).collect() }
+    if compact.is_empty() {
+        fallback.to_string()
+    } else {
+        compact.chars().take(80).collect()
+    }
 }
 
 fn collection_candidates(analysis: &AnalysisResult) -> Vec<(String, String, usize)> {
@@ -784,11 +1025,15 @@ fn collection_assignments(records: &[ImageRecord]) -> HashMap<String, String> {
 
     let mut groups: HashMap<String, (String, Vec<(String, Vec<String>)>)> = HashMap::new();
     for record in records {
-        let Some(analysis) = &record.analysis else { continue };
+        let Some(analysis) = &record.analysis else {
+            continue;
+        };
         let choice = collection_candidates(analysis)
             .into_iter()
             .filter(|(key, _, _)| counts.get(key).copied().unwrap_or_default() >= 2)
-            .max_by_key(|(key, _, priority)| (counts.get(key).copied().unwrap_or_default(), *priority));
+            .max_by_key(|(key, _, priority)| {
+                (counts.get(key).copied().unwrap_or_default(), *priority)
+            });
         if let Some((key, fallback_name, _)) = choice {
             groups
                 .entry(key)
@@ -837,7 +1082,9 @@ fn without_image_extension(value: &str) -> String {
     let lower = trimmed.to_lowercase();
     for extension in [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"] {
         if lower.ends_with(extension) {
-            return trimmed[..trimmed.len() - extension.len()].trim_end().to_string();
+            return trimmed[..trimmed.len() - extension.len()]
+                .trim_end()
+                .to_string();
         }
     }
     trimmed.to_string()
@@ -869,21 +1116,39 @@ fn build_organize_plan(
     let mut plans = Vec::new();
     for record in records {
         let record_path = record.path.clone();
-        let Some(mut analysis) = record.analysis else { continue };
+        let Some(mut analysis) = record.analysis else {
+            continue;
+        };
         authorize_path(&state, Path::new(&record.path))?;
         let category = sanitize_component(&analysis.category, "其他");
         let bucket = resolution_bucket(record.width, record.height).to_string();
-        let grouped = collections.get(&record_path).cloned().unwrap_or_else(|| "未归集".into());
-        let collection = sanitize_component(analysis.collection.take().as_deref().unwrap_or(&grouped), "未归集");
+        let grouped = collections
+            .get(&record_path)
+            .cloned()
+            .unwrap_or_else(|| "未归集".into());
+        let collection = sanitize_component(
+            analysis.collection.take().as_deref().unwrap_or(&grouped),
+            "未归集",
+        );
         let title = sanitize_component(&detailed_filename_description(&analysis), "未命名图片");
         let extension = sanitize_component(&record.extension, "jpg");
         let filename_base = format!("{}_{}", category, title);
         let mut sequence = 0usize;
         let target = loop {
-            let suffix = if sequence == 0 { String::new() } else { format!("-{sequence}") };
-            let directory = if collection == "未归集" { root.join(&category) } else { root.join(&category).join(&collection) };
+            let suffix = if sequence == 0 {
+                String::new()
+            } else {
+                format!("-{sequence}")
+            };
+            let directory = if collection == "未归集" {
+                root.join(&category)
+            } else {
+                root.join(&category).join(&collection)
+            };
             let candidate = directory.join(format!("{filename_base}{suffix}.{extension}"));
-            if !candidate.exists() && reserved.insert(candidate.clone()) { break candidate; }
+            if !candidate.exists() && reserved.insert(candidate.clone()) {
+                break candidate;
+            }
             sequence += 1;
         };
         plans.push(OrganizePlanItem {
@@ -893,7 +1158,11 @@ fn build_organize_plan(
             category,
             resolution_bucket: bucket,
             collection,
-            filename: target.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_string(),
+            filename: target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_string(),
         });
     }
     Ok(plans)
@@ -908,7 +1177,9 @@ fn move_file(source: &Path, target: &Path) -> Result<(), String> {
     if target.exists() {
         return Err("目标文件已存在，未覆盖。".into());
     }
-    let parent = target.parent().ok_or_else(|| "无效的目标路径。".to_string())?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| "无效的目标路径。".to_string())?;
     fs::create_dir_all(parent).map_err(app_error)?;
     match fs::rename(source, target) {
         Ok(()) => Ok(()),
@@ -920,7 +1191,10 @@ fn save_operation(state: &AppState, batch: &BatchOperation) -> Result<(), String
     let mut connection = open_db(&state.db_path)?;
     let transaction = connection.transaction().map_err(app_error)?;
     transaction
-        .execute("INSERT INTO operations(id, created_at) VALUES (?1, ?2)", params![batch.id, batch.created_at])
+        .execute(
+            "INSERT INTO operations(id, created_at) VALUES (?1, ?2)",
+            params![batch.id, batch.created_at],
+        )
         .map_err(app_error)?;
     for item in &batch.items {
         transaction
@@ -934,27 +1208,55 @@ fn save_operation(state: &AppState, batch: &BatchOperation) -> Result<(), String
 }
 
 #[tauri::command]
-fn execute_plan(state: State<AppState>, plans: Vec<OrganizePlanItem>) -> Result<BatchOperation, String> {
+fn execute_plan(
+    state: State<AppState>,
+    plans: Vec<OrganizePlanItem>,
+) -> Result<BatchOperation, String> {
     let selected: Vec<_> = plans.into_iter().filter(|item| item.selected).collect();
-    if selected.is_empty() { return Err("请至少选择一张图片。".into()); }
-    let mut batch = BatchOperation { id: Uuid::new_v4().to_string(), created_at: Local::now().to_rfc3339(), items: Vec::new() };
+    if selected.is_empty() {
+        return Err("请至少选择一张图片。".into());
+    }
+    let mut batch = BatchOperation {
+        id: Uuid::new_v4().to_string(),
+        created_at: Local::now().to_rfc3339(),
+        items: Vec::new(),
+    };
     for plan in selected {
         let source = authorize_path(&state, Path::new(&plan.source))?;
         let target = authorize_path(&state, Path::new(&plan.target))?;
         if target.exists() {
-            batch.items.push(OperationItem { source: source.to_string_lossy().to_string(), target: target.to_string_lossy().to_string(), moved: false, undo_error: Some("目标文件已存在，未覆盖。".into()) });
+            batch.items.push(OperationItem {
+                source: source.to_string_lossy().to_string(),
+                target: target.to_string_lossy().to_string(),
+                moved: false,
+                undo_error: Some("目标文件已存在，未覆盖。".into()),
+            });
             continue;
         }
         match move_file(&source, &target) {
-            Ok(()) => batch.items.push(OperationItem { source: source.to_string_lossy().to_string(), target: target.to_string_lossy().to_string(), moved: true, undo_error: None }),
-            Err(error) => batch.items.push(OperationItem { source: source.to_string_lossy().to_string(), target: target.to_string_lossy().to_string(), moved: false, undo_error: Some(error) }),
+            Ok(()) => batch.items.push(OperationItem {
+                source: source.to_string_lossy().to_string(),
+                target: target.to_string_lossy().to_string(),
+                moved: true,
+                undo_error: None,
+            }),
+            Err(error) => batch.items.push(OperationItem {
+                source: source.to_string_lossy().to_string(),
+                target: target.to_string_lossy().to_string(),
+                moved: false,
+                undo_error: Some(error),
+            }),
         }
     }
     save_operation(&state, &batch)?;
     Ok(batch)
 }
 
-fn read_batch(connection: &Connection, batch_id: &str, created_at: String) -> Result<BatchOperation, String> {
+fn read_batch(
+    connection: &Connection,
+    batch_id: &str,
+    created_at: String,
+) -> Result<BatchOperation, String> {
     let mut statement = connection
         .prepare("SELECT source, target, undone, undo_error FROM operation_items WHERE batch_id = ?1 ORDER BY id")
         .map_err(app_error)?;
@@ -970,15 +1272,23 @@ fn read_batch(connection: &Connection, batch_id: &str, created_at: String) -> Re
         .map_err(app_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(app_error)?;
-    Ok(BatchOperation { id: batch_id.to_string(), created_at, items })
+    Ok(BatchOperation {
+        id: batch_id.to_string(),
+        created_at,
+        items,
+    })
 }
 
 #[tauri::command]
 fn list_history(state: State<AppState>) -> Result<Vec<BatchOperation>, String> {
     let connection = open_db(&state.db_path)?;
-    let mut statement = connection.prepare("SELECT id, created_at FROM operations ORDER BY created_at DESC").map_err(app_error)?;
+    let mut statement = connection
+        .prepare("SELECT id, created_at FROM operations ORDER BY created_at DESC")
+        .map_err(app_error)?;
     let rows = statement
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .map_err(app_error)?;
     let mut batches = Vec::new();
     for row in rows {
@@ -991,10 +1301,18 @@ fn list_history(state: State<AppState>) -> Result<Vec<BatchOperation>, String> {
 #[tauri::command]
 fn undo_batch(state: State<AppState>, batch_id: String) -> Result<BatchOperation, String> {
     let connection = open_db(&state.db_path)?;
-    let created_at: String = connection.query_row("SELECT created_at FROM operations WHERE id = ?1", [&batch_id], |row| row.get(0)).map_err(app_error)?;
+    let created_at: String = connection
+        .query_row(
+            "SELECT created_at FROM operations WHERE id = ?1",
+            [&batch_id],
+            |row| row.get(0),
+        )
+        .map_err(app_error)?;
     let batch = read_batch(&connection, &batch_id, created_at)?;
     for item in &batch.items {
-        if !item.moved { continue; }
+        if !item.moved {
+            continue;
+        }
         let source = authorize_path(&state, Path::new(&item.source))?;
         let target = authorize_path(&state, Path::new(&item.target))?;
         let outcome = if !target.exists() {
@@ -1009,12 +1327,23 @@ fn undo_batch(state: State<AppState>, batch_id: String) -> Result<BatchOperation
             Err(error) => connection.execute("UPDATE operation_items SET undo_error = ?1 WHERE batch_id = ?2 AND source = ?3 AND target = ?4", params![error, batch_id, item.source, item.target]).map_err(app_error)?,
         };
     }
-    let created_at: String = connection.query_row("SELECT created_at FROM operations WHERE id = ?1", [&batch_id], |row| row.get(0)).map_err(app_error)?;
+    let created_at: String = connection
+        .query_row(
+            "SELECT created_at FROM operations WHERE id = ?1",
+            [&batch_id],
+            |row| row.get(0),
+        )
+        .map_err(app_error)?;
     read_batch(&connection, &batch_id, created_at)
 }
 
 fn similarity(left: &str, right: &str) -> f64 {
-    let (Ok(left), Ok(right)) = (u64::from_str_radix(left, 16), u64::from_str_radix(right, 16)) else { return 0.0; };
+    let (Ok(left), Ok(right)) = (
+        u64::from_str_radix(left, 16),
+        u64::from_str_radix(right, 16),
+    ) else {
+        return 0.0;
+    };
     (100.0 * (1.0 - (left ^ right).count_ones() as f64 / 64.0) * 100.0).round() / 100.0
 }
 
@@ -1026,7 +1355,9 @@ fn compare_duplicates(
     threshold: f64,
 ) -> Result<Vec<DuplicateMatch>, String> {
     let left_root = PathBuf::from(left_root).canonicalize().map_err(app_error)?;
-    let right_root = PathBuf::from(right_root).canonicalize().map_err(app_error)?;
+    let right_root = PathBuf::from(right_root)
+        .canonicalize()
+        .map_err(app_error)?;
     let left_root = authorize_path(&state, &left_root)?;
     let right_root = authorize_path(&state, &right_root)?;
     let left = scan_directory_impl(&left_root, None, true)?;
@@ -1035,9 +1366,18 @@ fn compare_duplicates(
     for first in &left {
         for second in &right {
             let exact = first.sha256 == second.sha256;
-            let score = if exact { 100.0 } else { similarity(&first.perceptual_hash, &second.perceptual_hash) };
+            let score = if exact {
+                100.0
+            } else {
+                similarity(&first.perceptual_hash, &second.perceptual_hash)
+            };
             if exact || score >= threshold.clamp(0.0, 100.0) {
-                matches.push(DuplicateMatch { left: first.clone(), right: second.clone(), similarity: score, exact });
+                matches.push(DuplicateMatch {
+                    left: first.clone(),
+                    right: second.clone(),
+                    similarity: score,
+                    exact,
+                });
             }
         }
     }
@@ -1089,7 +1429,8 @@ mod tests {
     use super::*;
 
     fn test_directory(label: &str) -> PathBuf {
-        let directory = std::env::temp_dir().join(format!("ollama-image-lab-{label}-{}", Uuid::new_v4()));
+        let directory =
+            std::env::temp_dir().join(format!("ollama-image-lab-{label}-{}", Uuid::new_v4()));
         fs::create_dir_all(&directory).unwrap();
         directory
     }
@@ -1112,7 +1453,20 @@ mod tests {
             scene: "山地日落".into(),
             ..Default::default()
         };
-        assert_eq!(detailed_filename_description(&analysis), "山峰日落_自然风光_山地日落");
+        assert_eq!(
+            detailed_filename_description(&analysis),
+            "山峰日落_自然风光_山地日落"
+        );
+    }
+
+    #[test]
+    fn analysis_parser_accepts_json_wrapped_in_markdown() {
+        let settings = AppSettings::default();
+        let content = "说明如下：\n```json\n{\"title\":\"山峰日落\",\"suggested_filename\":\"山峰日落.jpg\",\"category\":\"风景\",\"tags\":\"山峰，日落\",\"summary\":\"日落中的山峰\",\"theme\":\"自然风光\",\"scene\":\"山地日落\",\"style\":\"写实\",\"confidence\":\"0.9\"}\n```";
+        let result = parse_analysis_content(content, &settings).unwrap();
+        assert_eq!(result.category, "风景");
+        assert_eq!(result.tags, vec!["山峰", "日落"]);
+        assert_eq!(result.confidence, 0.9);
     }
 
     #[test]
@@ -1136,7 +1490,11 @@ mod tests {
         };
 
         assert!(authorize_path(&state, &allowed.join("future-file.jpg")).is_ok());
-        assert!(authorize_path(&state, &allowed.join("..").join("outside").join("escape.jpg")).is_err());
+        assert!(authorize_path(
+            &state,
+            &allowed.join("..").join("outside").join("escape.jpg")
+        )
+        .is_err());
 
         fs::remove_dir_all(base).unwrap();
     }
