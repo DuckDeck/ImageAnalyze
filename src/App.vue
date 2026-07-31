@@ -169,7 +169,7 @@ async function createPlan() {
   try {
     const useDefaultTarget = !targetRoot.value
     if (useDefaultTarget) targetRoot.value = await api.defaultOutputDirectory(sourceRoot.value)
-    plans.value = await api.buildPlan(records.value, targetRoot.value)
+    plans.value = await api.buildPlan(records.value, targetRoot.value, { ...settings })
     message.value = `已生成 ${plans.value.length} 条整理预览${useDefaultTarget ? '；将保存到来源目录中的“已分类”文件夹' : ''}；确认前不会改动原文件。`
   } catch (cause) {
     error.value = String(cause)
@@ -366,9 +366,9 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="plans.length" class="card plan-card">
-          <div class="section-heading"><div><h2>整理预览</h2><p>仅在确认后移动文件；可在此直接修改目标路径与集合名称。</p></div><button class="primary" :disabled="working || !selectedPlanCount" @click="executePlan">确认移动 {{ selectedPlanTotal }} 张</button></div>
-          <div class="plan-table"><div class="plan-row header"><span>执行</span><span>分类 / 集合</span><span>目标路径</span></div>
-            <div v-for="plan in plans" :key="plan.source" class="plan-row"><input v-model="plan.selected" type="checkbox" /><div><b>{{ plan.category }}</b><small><input v-model="plan.collection" class="inline-input" /></small></div><input v-model="plan.target" class="target-input" /></div>
+          <div class="section-heading"><div><h2>整理预览</h2><p>仅按预置分类存放：目标目录/分类/文件名；确认前不会改动原文件。</p></div><button class="primary" :disabled="working || !selectedPlanCount" @click="executePlan">确认移动 {{ selectedPlanTotal }} 张</button></div>
+          <div class="plan-table"><div class="plan-row header"><span>执行</span><span>分类</span><span>目标路径</span></div>
+            <div v-for="plan in plans" :key="plan.source" class="plan-row"><input v-model="plan.selected" type="checkbox" /><div><b>{{ plan.category }}</b></div><input v-model="plan.target" class="target-input" /></div>
           </div>
         </div>
       </section>

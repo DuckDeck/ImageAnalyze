@@ -9,7 +9,6 @@ export type AnalysisResult = {
   scene: string
   style: string
   confidence: number
-  collection?: string
 }
 
 export type ImageRecord = {
@@ -31,8 +30,6 @@ export type OrganizePlanItem = {
   target: string
   selected: boolean
   category: string
-  resolution_bucket: string
-  collection: string
   filename: string
 }
 

@@ -80,7 +80,6 @@ pub struct AnalysisResult {
     scene: String,
     style: String,
     confidence: f64,
-    collection: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,8 +103,6 @@ pub struct OrganizePlanItem {
     target: String,
     selected: bool,
     category: String,
-    resolution_bucket: String,
-    collection: String,
     filename: String,
 }
 
@@ -543,9 +540,10 @@ fn cached_analysis(
         )
         .optional()
         .map_err(app_error)?;
-    value
+    let result = value
         .map(|json| serde_json::from_str(&json).map_err(app_error))
-        .transpose()
+        .transpose()?;
+    Ok(result.filter(has_meaningful_analysis))
 }
 
 fn save_cached_analysis(
@@ -572,26 +570,96 @@ fn save_cached_analysis(
 }
 
 fn refine_category(mut result: AnalysisResult, settings: &AppSettings) -> AnalysisResult {
-    let female_category = settings
-        .categories
-        .iter()
-        .find(|category| category.trim() == "女性");
-    if result.category.trim() != "人物" || female_category.is_none() {
-        return result;
-    }
-    let mut evidence = vec![
+    let evidence = [
         result.title.as_str(),
         result.summary.as_str(),
         result.theme.as_str(),
         result.scene.as_str(),
+        result.style.as_str(),
+        result.visible_text.as_str(),
+    ]
+    .into_iter()
+    .chain(result.tags.iter().map(String::as_str))
+    .collect::<Vec<_>>()
+    .join(" ");
+    let tagged_preset_category = settings
+        .categories
+        .iter()
+        .filter(|category| !matches!(category.trim(), "人物" | "女性" | "其他"))
+        .filter(|category| result.tags.iter().any(|tag| tag.trim() == category.trim()))
+        .max_by_key(|category| category.chars().count())
+        .cloned();
+
+    // A matching preconfigured tag is more specific than 人物/女性. For example,
+    // 水滴 + 特写 belongs to 特写, and an illustrated woman tagged 动漫 belongs to 动漫.
+    if let Some(category) = tagged_preset_category {
+        result.category = category;
+        return result;
+    }
+
+    let female_words = [
+        "女性",
+        "女子",
+        "女孩",
+        "女人",
+        "美女",
+        "女士",
+        "女孩子",
+        "少女",
     ];
-    evidence.extend(result.tags.iter().map(String::as_str));
-    if evidence.iter().any(|value| {
-        ["女性", "女子", "女孩", "女人", "美女", "女士", "女孩子"]
+    let people_words = [
+        "人物", "人像", "模特", "肖像", "角色", "男性", "男人", "男孩", "女士", "女性", "女子",
+        "女孩", "女人", "美女", "少女",
+    ];
+    let has_female_subject = female_words.iter().any(|word| evidence.contains(word));
+    let has_people_subject = people_words.iter().any(|word| evidence.contains(word));
+    let has_space_theme = [
+        "星空", "星系", "星云", "宇宙", "银河", "行星", "地球", "月球", "夜空",
+    ]
+    .iter()
+    .any(|word| evidence.contains(word));
+    let people_category = settings
+        .categories
+        .iter()
+        .find(|category| category.trim() == "人物")
+        .cloned()
+        .unwrap_or_else(|| "人物".into());
+    let female_category = settings
+        .categories
+        .iter()
+        .find(|category| category.trim() == "女性")
+        .cloned();
+    let is_people_or_other = matches!(result.category.trim(), "人物" | "女性" | "其他");
+
+    // A visible person is always the primary subject, even with a starry background.
+    if has_people_subject {
+        if has_female_subject {
+            if let Some(category) = female_category {
+                result.category = category;
+            }
+        } else if result.category.trim() == "星空" || result.category.trim() == "其他" {
+            result.category = people_category;
+        }
+        return result;
+    }
+
+    // Only use 星空 for a human-free space scene. A starry background alone cannot
+    // override a woman, man, or character.
+    if is_people_or_other && has_space_theme {
+        if let Some(category) = settings
+            .categories
             .iter()
-            .any(|word| value.contains(word))
-    }) {
-        result.category = female_category.unwrap().clone();
+            .find(|category| category.trim() == "星空")
+        {
+            result.category = category.clone();
+            return result;
+        }
+    }
+
+    if result.category.trim() == "人物" && has_female_subject {
+        if let Some(category) = female_category {
+            result.category = category;
+        }
     }
     result
 }
@@ -670,7 +738,6 @@ fn parse_analysis_content(content: &str, settings: &AppSettings) -> Result<Analy
                     .and_then(|value| value.parse().ok())
             })
             .unwrap_or(0.0),
-        collection: None,
     };
     if !settings
         .categories
@@ -687,9 +754,15 @@ fn parse_analysis_content(content: &str, settings: &AppSettings) -> Result<Analy
     Ok(result)
 }
 
+fn has_meaningful_analysis(result: &AnalysisResult) -> bool {
+    (!result.title.trim().is_empty() && result.title.trim() != "未命名图片")
+        || !result.summary.trim().is_empty()
+        || !result.tags.is_empty()
+}
+
 fn ask_ollama(record: &ImageRecord, settings: &AppSettings) -> Result<AnalysisResult, String> {
     let image = thumbnail_base64(Path::new(&record.path), settings.analysis_max_side)?;
-    let prompt = "分析这张图片的可见内容，用简体中文返回结果。不要猜测人物身份、地点或拍摄时间；看不清的文字不要编造。若候选分类中存在“女性”，且图片主体为女性、女孩、女士或美女，必须选“女性”而不是“人物”；“人物”仅用于性别无法确定或不适合细分的情况。标题和建议文件名应包含主体、环境和显著视觉特征，使用 8–24 个简体中文字符，便于日后检索；文件名不含扩展名或路径字符。theme、scene、style 使用简短且稳定的中文词组，便于同类图片归集。严格遵循 JSON Schema，不要输出 Markdown。";
+    let prompt = "分析这张图片的可见内容，用简体中文返回结果。不要猜测人物身份、地点或拍摄时间；看不清的文字不要编造。分类必须反映画面最主要的可见主体，只有存在清晰可见的人类或人物角色时才能选“人物”或“女性”，不能因壁纸、场景、标题或标签而臆测人物。若候选分类中存在“星空”，且主体为星空、星系、星云、宇宙、银河、行星、地球或月球，必须选“星空”而非“人物”。若候选分类中存在“女性”，且图片主体为女性、女孩、女士或美女，必须选“女性”而不是“人物”；“人物”仅用于性别无法确定或不适合细分的真实人物或角色。标题和建议文件名应包含主体、环境和显著视觉特征，使用 8–24 个简体中文字符，便于日后检索；文件名不含扩展名或路径字符。theme、scene、style 使用简短且稳定的中文词组，便于同类图片归集。严格遵循 JSON Schema，不要输出 Markdown。";
     let url = format!("{}/api/chat", settings.ollama_url.trim_end_matches('/'));
     let formats = [
         ("严格结构化输出", analysis_schema(&settings.categories)),
@@ -738,7 +811,12 @@ fn ask_ollama(record: &ImageRecord, settings: &AppSettings) -> Result<AnalysisRe
             continue;
         }
         match parse_analysis_content(content, settings) {
-            Ok(result) => return Ok(result),
+            Ok(result) if has_meaningful_analysis(&result) => return Ok(result),
+            Ok(_) => {
+                let error = "模型只返回了空分类，没有提供可用于判断主体的描述。".to_string();
+                eprintln!("图片分析 {mode} 失败：{error}");
+                failures.push(format!("{mode}：{error}"));
+            }
             Err(error) => {
                 eprintln!("图片分析 {mode} 失败：{error}");
                 failures.push(format!("{mode}：{error}"));
@@ -950,15 +1028,6 @@ fn analyze_images(
     Ok(())
 }
 
-fn resolution_bucket(width: u32, height: u32) -> &'static str {
-    match width.max(height) {
-        0..=1000 => "≤1000px",
-        1001..=2000 => "1001–2000px",
-        2001..=4000 => "2001–4000px",
-        _ => "4001px以上",
-    }
-}
-
 fn sanitize_component(value: &str, fallback: &str) -> String {
     let invalid = ['\\', '/', ':', '*', '?', '"', '<', '>', '|', '\0'];
     let compact = value
@@ -980,92 +1049,6 @@ fn sanitize_component(value: &str, fallback: &str) -> String {
     } else {
         compact.chars().take(80).collect()
     }
-}
-
-fn collection_candidates(analysis: &AnalysisResult) -> Vec<(String, String, usize)> {
-    let category = analysis.category.trim().to_lowercase();
-    let mut candidates = Vec::new();
-    let mut seen = HashSet::new();
-    for (kind, value, priority) in [
-        ("theme", analysis.theme.as_str(), 4usize),
-        ("scene", analysis.scene.as_str(), 3usize),
-        ("style", analysis.style.as_str(), 2usize),
-    ] {
-        let value = value.trim();
-        if value.is_empty() || matches!(value, "未知" | "其他" | "无") {
-            continue;
-        }
-        let key = format!("{category}|{kind}|{}", value.to_lowercase());
-        if seen.insert(key.clone()) {
-            candidates.push((key, value.to_string(), priority));
-        }
-    }
-    for tag in &analysis.tags {
-        let tag = tag.trim();
-        if tag.is_empty() {
-            continue;
-        }
-        let key = format!("{category}|tag|{}", tag.to_lowercase());
-        if seen.insert(key.clone()) {
-            candidates.push((key, tag.to_string(), 1));
-        }
-    }
-    candidates
-}
-
-fn collection_assignments(records: &[ImageRecord]) -> HashMap<String, String> {
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for record in records {
-        if let Some(analysis) = &record.analysis {
-            for (key, _, _) in collection_candidates(analysis) {
-                *counts.entry(key).or_default() += 1;
-            }
-        }
-    }
-
-    let mut groups: HashMap<String, (String, Vec<(String, Vec<String>)>)> = HashMap::new();
-    for record in records {
-        let Some(analysis) = &record.analysis else {
-            continue;
-        };
-        let choice = collection_candidates(analysis)
-            .into_iter()
-            .filter(|(key, _, _)| counts.get(key).copied().unwrap_or_default() >= 2)
-            .max_by_key(|(key, _, priority)| {
-                (counts.get(key).copied().unwrap_or_default(), *priority)
-            });
-        if let Some((key, fallback_name, _)) = choice {
-            groups
-                .entry(key)
-                .or_insert_with(|| (fallback_name, Vec::new()))
-                .1
-                .push((record.path.clone(), analysis.tags.clone()));
-        }
-    }
-
-    let mut assignments = HashMap::new();
-    for (_, (fallback_name, members)) in groups {
-        let mut tag_counts: HashMap<String, usize> = HashMap::new();
-        for (_, tags) in &members {
-            let mut seen_tags = HashSet::new();
-            for tag in tags {
-                let tag = tag.trim();
-                if !tag.is_empty() && seen_tags.insert(tag.to_lowercase()) {
-                    *tag_counts.entry(tag.to_string()).or_default() += 1;
-                }
-            }
-        }
-        let collection = tag_counts
-            .into_iter()
-            .filter(|(_, count)| *count >= 2)
-            .max_by_key(|(_, count)| *count)
-            .map(|(tag, _)| tag)
-            .unwrap_or(fallback_name);
-        for (path, _) in members {
-            assignments.insert(path, collection.clone());
-        }
-    }
-    assignments
 }
 
 #[tauri::command]
@@ -1109,27 +1092,26 @@ fn build_organize_plan(
     state: State<AppState>,
     records: Vec<ImageRecord>,
     target_root: String,
+    settings: AppSettings,
 ) -> Result<Vec<OrganizePlanItem>, String> {
     let root = authorize_path(&state, Path::new(&target_root))?;
-    let collections = collection_assignments(&records);
+    let records: Vec<ImageRecord> = records
+        .into_iter()
+        .map(|mut record| {
+            record.analysis = record
+                .analysis
+                .map(|analysis| refine_category(analysis, &settings));
+            record
+        })
+        .collect();
     let mut reserved = HashSet::new();
     let mut plans = Vec::new();
     for record in records {
-        let record_path = record.path.clone();
-        let Some(mut analysis) = record.analysis else {
+        let Some(analysis) = record.analysis else {
             continue;
         };
         authorize_path(&state, Path::new(&record.path))?;
         let category = sanitize_component(&analysis.category, "其他");
-        let bucket = resolution_bucket(record.width, record.height).to_string();
-        let grouped = collections
-            .get(&record_path)
-            .cloned()
-            .unwrap_or_else(|| "未归集".into());
-        let collection = sanitize_component(
-            analysis.collection.take().as_deref().unwrap_or(&grouped),
-            "未归集",
-        );
         let title = sanitize_component(&detailed_filename_description(&analysis), "未命名图片");
         let extension = sanitize_component(&record.extension, "jpg");
         let filename_base = format!("{}_{}", category, title);
@@ -1140,11 +1122,7 @@ fn build_organize_plan(
             } else {
                 format!("-{sequence}")
             };
-            let directory = if collection == "未归集" {
-                root.join(&category)
-            } else {
-                root.join(&category).join(&collection)
-            };
+            let directory = root.join(&category);
             let candidate = directory.join(format!("{filename_base}{suffix}.{extension}"));
             if !candidate.exists() && reserved.insert(candidate.clone()) {
                 break candidate;
@@ -1156,8 +1134,6 @@ fn build_organize_plan(
             target: target.to_string_lossy().to_string(),
             selected: true,
             category,
-            resolution_bucket: bucket,
-            collection,
             filename: target
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -1436,13 +1412,6 @@ mod tests {
     }
 
     #[test]
-    fn buckets_follow_longest_side() {
-        assert_eq!(resolution_bucket(1000, 800), "≤1000px");
-        assert_eq!(resolution_bucket(1001, 300), "1001–2000px");
-        assert_eq!(resolution_bucket(4001, 2000), "4001px以上");
-    }
-
-    #[test]
     fn file_names_are_safe() {
         assert_eq!(sanitize_component("a/b:*?", "fallback"), "a-b");
         assert_eq!(sanitize_component("...", "fallback"), "fallback");
@@ -1467,6 +1436,77 @@ mod tests {
         assert_eq!(result.category, "风景");
         assert_eq!(result.tags, vec!["山峰", "日落"]);
         assert_eq!(result.confidence, 0.9);
+    }
+
+    #[test]
+    fn starry_scenes_are_not_kept_in_people_category() {
+        let mut settings = AppSettings::default();
+        settings.categories.push("星空".into());
+        let result = refine_category(
+            AnalysisResult {
+                category: "人物".into(),
+                summary: "画面展示地球上方的星空和星座连线。".into(),
+                tags: vec!["地球".into(), "星空".into(), "宇宙".into()],
+                ..Default::default()
+            },
+            &settings,
+        );
+        assert_eq!(result.category, "星空");
+    }
+
+    #[test]
+    fn women_are_not_moved_to_starry_category_by_background_words() {
+        let mut settings = AppSettings::default();
+        settings.categories.extend(["星空".into(), "女性".into()]);
+        let result = refine_category(
+            AnalysisResult {
+                category: "星空".into(),
+                title: "梦幻少女星空背景".into(),
+                summary: "一名女性站在海边。".into(),
+                tags: vec!["女性".into(), "星空背景".into()],
+                ..Default::default()
+            },
+            &settings,
+        );
+        assert_eq!(result.category, "女性");
+    }
+
+    #[test]
+    fn specific_preset_tag_beats_people_category() {
+        let mut settings = AppSettings::default();
+        settings
+            .categories
+            .extend(["特写".into(), "动漫".into(), "女性".into()]);
+        let closeup = refine_category(
+            AnalysisResult {
+                category: "人物".into(),
+                tags: vec!["水滴".into(), "玻璃".into(), "特写".into()],
+                summary: "玻璃表面的水滴特写。".into(),
+                ..Default::default()
+            },
+            &settings,
+        );
+        assert_eq!(closeup.category, "特写");
+
+        let anime = refine_category(
+            AnalysisResult {
+                category: "女性".into(),
+                tags: vec!["动漫".into(), "水花".into(), "少女".into()],
+                summary: "一名动漫少女。".into(),
+                ..Default::default()
+            },
+            &settings,
+        );
+        assert_eq!(anime.category, "动漫");
+    }
+
+    #[test]
+    fn empty_model_result_is_not_accepted() {
+        assert!(!has_meaningful_analysis(&AnalysisResult::default()));
+        assert!(has_meaningful_analysis(&AnalysisResult {
+            title: "海边女性".into(),
+            ..Default::default()
+        }));
     }
 
     #[test]
