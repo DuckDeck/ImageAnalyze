@@ -18,8 +18,29 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-const DEFAULT_CATEGORIES: [&str; 11] = [
-    "人物", "宠物", "风景", "建筑", "食物", "商品", "文档", "截图", "交通", "植物", "其他",
+const DEFAULT_CATEGORIES: [&str; 22] = [
+    "人物",
+    "宠物",
+    "风景",
+    "森林",
+    "城市建筑",
+    "食物",
+    "商品",
+    "文档",
+    "截图",
+    "车辆交通",
+    "自然",
+    "植物",
+    "动物",
+    "宇宙星空",
+    "女性",
+    "卡通动漫",
+    "游戏",
+    "抽象",
+    "光影",
+    "特写",
+    "战争军事",
+    "其他",
 ];
 
 #[derive(Clone)]
@@ -151,6 +172,29 @@ impl Default for AppSettings {
             duplicate_threshold: 90.0,
         }
     }
+}
+
+fn canonical_category_name(category: &str) -> &str {
+    match category.trim() {
+        "建筑" => "城市建筑",
+        "动漫" => "卡通动漫",
+        "战争" | "军事" => "战争军事",
+        value => value,
+    }
+}
+
+fn normalize_categories(categories: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    categories
+        .into_iter()
+        .map(|category| canonical_category_name(&category).to_string())
+        .filter(|category| !category.is_empty() && seen.insert(category.clone()))
+        .collect()
+}
+
+fn normalize_settings(mut settings: AppSettings) -> AppSettings {
+    settings.categories = normalize_categories(settings.categories);
+    settings
 }
 
 #[derive(Serialize, Clone)]
@@ -432,12 +476,17 @@ fn get_settings(state: State<AppState>) -> Result<AppSettings, String> {
         .optional()
         .map_err(app_error)?;
     value
-        .map(|json| serde_json::from_str(&json).map_err(app_error))
+        .map(|json| {
+            serde_json::from_str(&json)
+                .map(normalize_settings)
+                .map_err(app_error)
+        })
         .unwrap_or_else(|| Ok(AppSettings::default()))
 }
 
 #[tauri::command]
 fn save_settings(state: State<AppState>, settings: AppSettings) -> Result<(), String> {
+    let settings = normalize_settings(settings);
     let connection = open_db(&state.db_path)?;
     connection
         .execute(
@@ -582,6 +631,13 @@ fn refine_category(mut result: AnalysisResult, settings: &AppSettings) -> Analys
     .chain(result.tags.iter().map(String::as_str))
     .collect::<Vec<_>>()
     .join(" ");
+    if let Some(category) = settings
+        .categories
+        .iter()
+        .find(|category| category.trim() == canonical_category_name(result.category.trim()))
+    {
+        result.category = category.clone();
+    }
     let tagged_preset_category = settings
         .categories
         .iter()
@@ -595,6 +651,122 @@ fn refine_category(mut result: AnalysisResult, settings: &AppSettings) -> Analys
     if let Some(category) = tagged_preset_category {
         result.category = category;
         return result;
+    }
+
+    let is_people_or_other = matches!(result.category.trim(), "人物" | "女性" | "其他");
+    if is_people_or_other {
+        // These visual categories take precedence over a generic person label. This also
+        // repairs cached analyses created before the category names were refined.
+        let visual_categories: [(&[&str], &[&str]); 11] = [
+            (
+                &["战争军事", "战争", "军事"],
+                &[
+                    "战争",
+                    "军事",
+                    "战斗机",
+                    "战机",
+                    "导弹",
+                    "空中编队",
+                    "军机",
+                    "武器",
+                    "军装",
+                    "坦克",
+                    "战场",
+                    "火炮",
+                    "空战",
+                    "舰艇",
+                    "飞行表演",
+                    "喷烟",
+                ],
+            ),
+            (
+                &["游戏"],
+                &["游戏", "游戏画面", "游戏截图", "虚拟场景", "界面", "hud"],
+            ),
+            (
+                &["卡通动漫", "动漫"],
+                &["卡通", "动漫", "动画", "二次元", "漫画", "插画"],
+            ),
+            (
+                &["特写"],
+                &[
+                    "特写",
+                    "微距",
+                    "近景",
+                    "水滴",
+                    "雨滴",
+                    "露珠",
+                    "纹理",
+                    "玻璃表面",
+                ],
+            ),
+            (
+                &["森林"],
+                &["森林", "树林", "林间", "林地", "丛林", "树冠", "树干"],
+            ),
+            (
+                &["城市建筑", "建筑"],
+                &["城市", "建筑", "大厦", "高楼", "天际线", "街道", "城市夜景"],
+            ),
+            (
+                &["文档"],
+                &["文档", "古籍", "书籍", "地图", "手稿", "卷轴", "纸张"],
+            ),
+            (
+                &["车辆交通", "交通"],
+                &[
+                    "帆船",
+                    "游艇",
+                    "船舶",
+                    "汽车",
+                    "越野车",
+                    "改装越野车",
+                    "皮卡",
+                    "摩托车",
+                    "列车",
+                    "民航",
+                    "航行",
+                    "航海",
+                ],
+            ),
+            (
+                &["宇宙星空", "星空"],
+                &[
+                    "星空", "星系", "星云", "宇宙", "银河", "行星", "地球", "月球", "夜空",
+                ],
+            ),
+            (
+                &["自然"],
+                &[
+                    "自然", "落叶", "山峰", "山脉", "湖泊", "河流", "海洋", "瀑布", "田野",
+                ],
+            ),
+            (
+                &["光影"],
+                &["光影", "光束", "光线", "彩光", "耀斑", "散景", "霓虹"],
+            ),
+        ];
+        if let Some(category) = visual_categories
+            .iter()
+            .find_map(|(category_names, keywords)| {
+                keywords
+                    .iter()
+                    .any(|keyword| evidence.contains(keyword))
+                    .then(|| {
+                        category_names.iter().find_map(|category_name| {
+                            settings
+                                .categories
+                                .iter()
+                                .find(|configured| configured.trim() == *category_name)
+                                .cloned()
+                        })
+                    })
+                    .flatten()
+            })
+        {
+            result.category = category;
+            return result;
+        }
     }
 
     let female_words = [
@@ -629,8 +801,6 @@ fn refine_category(mut result: AnalysisResult, settings: &AppSettings) -> Analys
         .iter()
         .find(|category| category.trim() == "女性")
         .cloned();
-    let is_people_or_other = matches!(result.category.trim(), "人物" | "女性" | "其他");
-
     // A visible person is always the primary subject, even with a starry background.
     if has_people_subject {
         if has_female_subject {
@@ -654,6 +824,19 @@ fn refine_category(mut result: AnalysisResult, settings: &AppSettings) -> Analys
             result.category = category.clone();
             return result;
         }
+    }
+
+    // A generic person label is not a safe fallback. If no person is actually described
+    // and no configured visual category matched, keep the image in 其他 for review.
+    if is_people_or_other && !has_people_subject {
+        if let Some(category) = settings
+            .categories
+            .iter()
+            .find(|category| category.trim() == "其他")
+        {
+            result.category = category.clone();
+        }
+        return result;
     }
 
     if result.category.trim() == "人物" && has_female_subject {
@@ -1000,6 +1183,7 @@ fn analyze_images(
     }
 
     let worker_state = state.inner().clone();
+    let settings = normalize_settings(settings);
     std::thread::spawn(move || {
         let _reset_when_finished = AnalysisRunGuard {
             state: &worker_state,
@@ -1094,6 +1278,7 @@ fn build_organize_plan(
     target_root: String,
     settings: AppSettings,
 ) -> Result<Vec<OrganizePlanItem>, String> {
+    let settings = normalize_settings(settings);
     let root = authorize_path(&state, Path::new(&target_root))?;
     let records: Vec<ImageRecord> = records
         .into_iter()
@@ -1498,6 +1683,100 @@ mod tests {
             &settings,
         );
         assert_eq!(anime.category, "动漫");
+    }
+
+    #[test]
+    fn visual_evidence_repairs_generic_people_categories() {
+        let settings = AppSettings::default();
+        let cases = [
+            ("彩色光束背景", "光影"),
+            ("雨滴玻璃表面微距", "特写"),
+            ("柔光落叶自然景观", "自然"),
+            ("阳光穿过森林树冠", "森林"),
+            ("卡通孔雀动画插画", "卡通动漫"),
+            ("城市夜景高楼天际线", "城市建筑"),
+            ("游戏画面虚拟场景", "游戏"),
+        ];
+
+        for (summary, expected_category) in cases {
+            let result = refine_category(
+                AnalysisResult {
+                    category: "人物".into(),
+                    summary: summary.into(),
+                    ..Default::default()
+                },
+                &settings,
+            );
+            assert_eq!(result.category, expected_category, "{summary}");
+        }
+    }
+
+    #[test]
+    fn legacy_category_names_are_migrated() {
+        let settings = normalize_settings(AppSettings {
+            categories: vec!["建筑".into(), "动漫".into(), "战争".into(), "建筑".into()],
+            ..AppSettings::default()
+        });
+        assert_eq!(
+            settings.categories,
+            vec!["城市建筑", "卡通动漫", "战争军事"]
+        );
+    }
+
+    #[test]
+    fn military_evidence_uses_the_war_category() {
+        let settings = AppSettings::default();
+        let result = refine_category(
+            AnalysisResult {
+                category: "人物".into(),
+                summary: "两架迷彩涂装战斗机在沙漠上空飞行，前方战机正发射导弹。".into(),
+                tags: vec!["战斗机".into(), "导弹".into(), "空中编队".into()],
+                ..Default::default()
+            },
+            &settings,
+        );
+        assert_eq!(result.category, "战争军事");
+    }
+
+    #[test]
+    fn vehicle_and_uncategorized_images_do_not_stay_in_people() {
+        let settings = AppSettings::default();
+        let vehicle = refine_category(
+            AnalysisResult {
+                category: "人物".into(),
+                summary: "一辆锈迹斑斑的改装越野车在荒漠公路上行驶。".into(),
+                tags: vec!["越野车".into(), "废土风格".into()],
+                ..Default::default()
+            },
+            &settings,
+        );
+        assert_eq!(vehicle.category, "车辆交通");
+
+        let uncategorized = refine_category(
+            AnalysisResult {
+                category: "人物".into(),
+                summary: "被紫色火焰环绕的钢铁手套徽章，背景为深色。".into(),
+                tags: vec!["钢铁手套".into(), "火焰".into(), "徽章".into()],
+                ..Default::default()
+            },
+            &settings,
+        );
+        assert_eq!(uncategorized.category, "其他");
+    }
+
+    #[test]
+    fn airshow_smoke_is_treated_as_military() {
+        let settings = AppSettings::default();
+        let result = refine_category(
+            AnalysisResult {
+                category: "人物".into(),
+                summary: "一架白色飞机在空中进行喷烟飞行表演。".into(),
+                tags: vec!["飞机".into(), "喷烟".into(), "表演".into()],
+                ..Default::default()
+            },
+            &settings,
+        );
+        assert_eq!(result.category, "战争军事");
     }
 
     #[test]
