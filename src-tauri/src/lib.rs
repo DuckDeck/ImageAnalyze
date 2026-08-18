@@ -495,6 +495,23 @@ fn authorize_directory(state: State<AppState>, path: String) -> Result<(), Strin
 }
 
 #[tauri::command]
+fn authorize_file_parent(state: State<AppState>, path: String) -> Result<String, String> {
+    let file = PathBuf::from(path).canonicalize().map_err(app_error)?;
+    if !file.is_file() {
+        return Err("请选择有效的媒体文件。".into());
+    }
+    let parent = file
+        .parent()
+        .ok_or_else(|| "无法确定所选文件所在的文件夹。".to_string())?
+        .to_path_buf();
+    let mut roots = state.roots.lock().map_err(app_error)?;
+    if !roots.contains(&parent) {
+        roots.push(parent.clone());
+    }
+    Ok(parent.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 async fn scan_directory(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2089,6 +2106,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             authorize_directory,
+            authorize_file_parent,
             scan_directory,
             scan_videos,
             get_settings,

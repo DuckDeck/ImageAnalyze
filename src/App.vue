@@ -34,6 +34,7 @@ const progress = ref<Progress | null>(null)
 const scanProgress = ref<ScanProgress | null>(null)
 const error = ref('')
 const message = ref('')
+const settingsMessage = ref('')
 const working = ref(false)
 const analysisMode = ref<AnalysisMode>('idle')
 const settings = reactive<AppSettings>({
@@ -79,21 +80,52 @@ function clearNotice() {
   message.value = ''
 }
 
+function navigate(target: Page) {
+  if (page.value !== target) settingsMessage.value = ''
+  page.value = target
+  if (target === 'history') void loadHistory()
+}
+
 function showMoreImages() {
   previewLimit.value += 30
   void loadPreviews(visibleRecords.value)
 }
 
-async function pickDirectory(target: 'source' | 'target' | 'left' | 'right' | 'video') {
-  clearNotice()
-  const value = await open({ directory: true, multiple: false, title: '选择图片目录' })
-  if (typeof value !== 'string') return
-  await api.authorizeDirectory(value)
+type DirectoryTarget = 'source' | 'target' | 'left' | 'right' | 'video'
+
+function setSelectedDirectory(target: DirectoryTarget, value: string) {
   if (target === 'source') sourceRoot.value = value
   if (target === 'target') targetRoot.value = value
   if (target === 'left') leftRoot.value = value
   if (target === 'right') rightRoot.value = value
   if (target === 'video') videoRoot.value = value
+}
+
+async function pickDirectory(target: DirectoryTarget) {
+  clearNotice()
+  const value = await open({
+    directory: true,
+    multiple: false,
+    title: target === 'target' ? '选择输出目录' : '选择要扫描的文件夹'
+  })
+  if (typeof value !== 'string') return
+  await api.authorizeDirectory(value)
+  setSelectedDirectory(target, value)
+}
+
+async function pickMediaFile(target: Exclude<DirectoryTarget, 'target'>) {
+  clearNotice()
+  const isVideo = target === 'video'
+  const value = await open({
+    directory: false,
+    multiple: false,
+    title: isVideo ? '选择文件夹中的任意视频' : '选择文件夹中的任意图片',
+    filters: isVideo
+      ? [{ name: '视频文件', extensions: ['mp4', 'mov', 'mkv', 'avi', 'webm', 'm4v', 'wmv', 'flv', 'ts', 'mts', 'm2ts'] }]
+      : [{ name: '图片文件', extensions: ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'] }]
+  })
+  if (typeof value !== 'string') return
+  setSelectedDirectory(target, await api.authorizeFileParent(value))
 }
 
 function formatDuration(seconds: number) {
@@ -307,9 +339,14 @@ async function loadModels() {
 
 async function saveSettings() {
   clearNotice()
-  settings.categories = settings.categories.map(item => item.trim()).filter(Boolean)
-  await api.saveSettings({ ...settings })
-  message.value = '设置已保存。'
+  settingsMessage.value = ''
+  try {
+    settings.categories = settings.categories.map(item => item.trim()).filter(Boolean)
+    await api.saveSettings({ ...settings })
+    settingsMessage.value = '设置已保存。'
+  } catch (cause) {
+    error.value = String(cause)
+  }
 }
 
 function addCategory() {
@@ -401,11 +438,11 @@ onBeforeUnmount(() => {
     <aside class="sidebar">
       <div class="brand"><span class="brand-mark">◈</span><span>本地媒体整理</span></div>
       <nav>
-        <button :class="{ active: page === 'organize' }" @click="page = 'organize'">▦ 图片整理</button>
-        <button :class="{ active: page === 'videos' }" @click="page = 'videos'">▶ 视频整理</button>
-        <button :class="{ active: page === 'duplicates' }" @click="page = 'duplicates'">⌘ 重复检测</button>
-        <button :class="{ active: page === 'history' }" @click="page = 'history'; loadHistory()">↶ 历史记录</button>
-        <button :class="{ active: page === 'settings' }" @click="page = 'settings'">⚙ 设置</button>
+        <button :class="{ active: page === 'organize' }" @click="navigate('organize')">▦ 图片整理</button>
+        <button :class="{ active: page === 'videos' }" @click="navigate('videos')">▶ 视频整理</button>
+        <button :class="{ active: page === 'duplicates' }" @click="navigate('duplicates')">⌘ 重复检测</button>
+        <button :class="{ active: page === 'history' }" @click="navigate('history')">↶ 历史记录</button>
+        <button :class="{ active: page === 'settings' }" @click="navigate('settings')">⚙ 设置</button>
       </nav>
       <div class="sidebar-foot">只连接本机 Ollama<br><strong>{{ settings.model }}</strong></div>
     </aside>
@@ -421,7 +458,7 @@ onBeforeUnmount(() => {
 
       <section v-if="page === 'organize'" class="page-stack">
         <div class="card toolbar-card">
-          <div class="path-picker"><label>图片来源目录</label><button class="path" @click="pickDirectory('source')">{{ sourceRoot || '选择要整理的文件夹' }}</button></div>
+          <div class="path-picker"><label>图片来源目录</label><div class="path-actions"><button class="path" @click="pickDirectory('source')">{{ sourceRoot || '选择图片文件夹' }}</button><button class="secondary locate-button" @click="pickMediaFile('source')">通过图片定位</button></div></div>
           <button class="secondary" :disabled="!sourceRoot || working" @click="scan">扫描图片</button>
           <div class="path-picker"><label>整理目标根目录（可选）</label><button class="path" @click="pickDirectory('target')">{{ targetRoot || '默认：来源目录/已分类' }}</button></div>
           <button class="primary" :disabled="!records.some(record => !record.analysis) || working" @click="analyze">使用 Ollama 分析</button>
@@ -452,7 +489,7 @@ onBeforeUnmount(() => {
             <img v-if="previews[record.path]" :src="previews[record.path]" :alt="record.name" />
             <div v-else class="image-placeholder">读取预览中…</div>
             <div class="image-info"><strong :title="record.name">{{ record.name }}</strong><span>{{ record.width }} × {{ record.height }} · {{ (record.size_bytes / 1024 / 1024).toFixed(1) }} MB</span>
-              <template v-if="record.analysis"><b>{{ record.analysis.category }}</b><p>{{ record.analysis.summary }}</p><div class="tags"><i v-for="tag in record.analysis.tags.slice(0, 3)" :key="tag">{{ tag }}</i></div></template>
+              <template v-if="record.analysis"><b>{{ record.analysis.category }}</b><p class="analysis-summary" :title="record.analysis.summary">{{ record.analysis.summary }}</p><div class="tags"><i v-for="tag in record.analysis.tags.slice(0, 3)" :key="tag">{{ tag }}</i></div></template>
               <p v-else-if="record.error" class="failed">{{ record.error }}</p><p v-else>等待分析</p>
             </div>
           </article>
@@ -468,7 +505,7 @@ onBeforeUnmount(() => {
 
       <section v-else-if="page === 'videos'" class="page-stack">
         <div class="card toolbar-card video-toolbar">
-          <div class="path-picker"><label>视频来源目录</label><button class="path" @click="pickDirectory('video')">{{ videoRoot || '选择电影、手机视频或录屏所在文件夹' }}</button></div>
+          <div class="path-picker"><label>视频来源目录</label><div class="path-actions"><button class="path" @click="pickDirectory('video')">{{ videoRoot || '选择视频文件夹' }}</button><button class="secondary locate-button" @click="pickMediaFile('video')">通过视频定位</button></div></div>
           <button class="secondary" :disabled="!videoRoot || working" @click="scanVideos">扫描视频</button>
           <button class="primary" :disabled="!videoRecords.some(record => !record.analysis) || working" @click="analyzeVideos">提取关键帧并分析</button>
         </div>
@@ -488,7 +525,7 @@ onBeforeUnmount(() => {
             <img v-if="videoPreviews[record.path]" :src="videoPreviews[record.path]" :alt="record.name" />
             <div v-else class="image-placeholder">等待 FFmpeg 预览</div>
             <div class="image-info"><strong :title="record.name">{{ record.name }}</strong><span>{{ formatDuration(record.duration_seconds) }} · {{ record.width }} × {{ record.height }} · {{ record.codec || '未知编码' }} · {{ (record.size_bytes / 1024 / 1024).toFixed(1) }} MB</span>
-              <template v-if="record.analysis"><b>{{ record.analysis.video_type }}</b><p>{{ record.analysis.summary }}</p><div class="tags"><i v-for="tag in record.analysis.tags.slice(0, 4)" :key="tag">{{ tag }}</i></div></template>
+              <template v-if="record.analysis"><b>{{ record.analysis.video_type }}</b><p class="analysis-summary" :title="record.analysis.summary">{{ record.analysis.summary }}</p><div class="tags"><i v-for="tag in record.analysis.tags.slice(0, 4)" :key="tag">{{ tag }}</i></div></template>
               <p v-else-if="record.error" class="failed">{{ record.error }}</p><p v-else>等待分析</p>
             </div>
           </article>
@@ -515,6 +552,7 @@ onBeforeUnmount(() => {
       </section>
 
       <section v-else class="page-stack settings-page">
+        <div v-if="settingsMessage" class="notice success settings-notice">{{ settingsMessage }}</div>
         <div class="card settings-card"><h2>Ollama 连接</h2><label>本地服务地址<input v-model="settings.ollama_url" /></label><label>视觉模型<select v-model="settings.model"><option v-for="model in models" :key="model" :value="model">{{ model }}</option><option v-if="!models.includes(settings.model)" :value="settings.model">{{ settings.model }}</option></select></label><button class="secondary" @click="loadModels">重新读取模型</button></div>
         <div class="card settings-card"><h2>性能与相似度</h2><label>分析图片长边（px）<input v-model.number="settings.analysis_max_side" type="number" min="320" max="2048" step="80" /></label><p>默认 800px：保留分类和命名所需信息，同时减轻视觉模型处理时间。</p><label>重复图片相似度阈值<input v-model.number="settings.duplicate_threshold" type="number" min="50" max="100" /></label></div>
         <div class="card settings-card"><h2>分类设置</h2><p>内置分类由程序提供，会自动同步且不可修改或删除；你添加的自定义分类可以修改和删除。</p><div class="category-list"><div v-for="(category, index) in settings.categories" :key="`${category}-${index}`" :class="{ 'built-in-category': defaultCategorySet.has(category) }"><input v-model="settings.categories[index]" :readonly="defaultCategorySet.has(category)" /><span v-if="defaultCategorySet.has(category)" class="category-lock" title="内置分类">内置</span><button v-else class="icon-button" title="删除自定义分类" @click="settings.categories.splice(index, 1)">×</button></div></div><button class="secondary" @click="addCategory">添加自定义分类</button></div>

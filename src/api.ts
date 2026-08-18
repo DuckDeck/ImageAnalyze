@@ -3,6 +3,7 @@ import type { AppSettings, BatchOperation, DuplicateMatch, ImageRecord, Organize
 
 export const api = {
   authorizeDirectory: (path: string) => invoke<void>('authorize_directory', { path }),
+  authorizeFileParent: (path: string) => invoke<string>('authorize_file_parent', { path }),
   scanDirectory: (path: string) => invoke<ImageRecord[]>('scan_directory', { path }),
   scanVideos: (path: string) => invoke<VideoRecord[]>('scan_videos', { path }),
   getSettings: () => invoke<AppSettings>('get_settings'),
