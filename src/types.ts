@@ -33,6 +33,30 @@ export type OrganizePlanItem = {
   filename: string
 }
 
+export type VideoAnalysisResult = {
+  title: string
+  suggested_filename: string
+  video_type: string
+  summary: string
+  tags: string[]
+  confidence: number
+}
+
+export type VideoRecord = {
+  path: string
+  name: string
+  extension: string
+  size_bytes: number
+  duration_seconds: number
+  width: number
+  height: number
+  codec: string
+  created_at: string
+  modified_at: string
+  analysis?: VideoAnalysisResult
+  error?: string
+}
+
 export type DuplicateMatch = {
   left: ImageRecord
   right: ImageRecord

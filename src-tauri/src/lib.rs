@@ -6,11 +6,14 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Cursor, Read},
     path::{Path, PathBuf},
+    process::{Command, Output},
     sync::{Arc, Condvar, Mutex},
     time::Duration,
 };
@@ -118,6 +121,41 @@ pub struct ImageRecord {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct VideoAnalysisResult {
+    title: String,
+    suggested_filename: String,
+    video_type: String,
+    summary: String,
+    tags: Vec<String>,
+    confidence: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoRecord {
+    path: String,
+    name: String,
+    extension: String,
+    size_bytes: u64,
+    duration_seconds: f64,
+    width: u32,
+    height: u32,
+    codec: String,
+    created_at: String,
+    modified_at: String,
+    analysis: Option<VideoAnalysisResult>,
+    error: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+struct VideoProgress {
+    current: usize,
+    total: usize,
+    file: String,
+    status: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrganizePlanItem {
     source: String,
@@ -185,7 +223,10 @@ fn canonical_category_name(category: &str) -> &str {
 
 fn normalize_categories(categories: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
-    categories
+    DEFAULT_CATEGORIES
+        .iter()
+        .map(|category| category.to_string())
+        .chain(categories)
         .into_iter()
         .map(|category| canonical_category_name(&category).to_string())
         .filter(|category| !category.is_empty() && seen.insert(category.clone()))
@@ -464,6 +505,479 @@ async fn scan_directory(
     scan_directory_impl(&root, Some(&app), false)
 }
 
+fn is_video(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some(
+            "mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" | "wmv" | "flv" | "ts" | "mts" | "m2ts"
+        )
+    )
+}
+
+fn media_program(program: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let executable = format!("{program}.exe");
+        let mut candidates = Vec::new();
+        if let Some(directory) = std::env::var_os("FFMPEG_HOME") {
+            candidates.push(PathBuf::from(directory).join("bin").join(&executable));
+        }
+        if let Some(directory) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(directory)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join(&executable),
+            );
+        }
+        if let Some(directory) = std::env::var_os("ProgramFiles") {
+            candidates.push(
+                PathBuf::from(directory)
+                    .join("ffmpeg")
+                    .join("bin")
+                    .join(&executable),
+            );
+        }
+        candidates.push(PathBuf::from(r"C:\ffmpeg\bin").join(&executable));
+        if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
+            return found;
+        }
+    }
+    PathBuf::from(program)
+}
+
+fn media_command(program: &str) -> Command {
+    let mut command = Command::new(media_program(program));
+    #[cfg(windows)]
+    command.creation_flags(0x08000000);
+    command
+}
+
+fn basic_video_record(path: &Path, error: String) -> VideoRecord {
+    let metadata = fs::metadata(path).ok();
+    VideoRecord {
+        path: path.to_string_lossy().to_string(),
+        name: path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_string(),
+        extension: path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase(),
+        size_bytes: metadata
+            .as_ref()
+            .map(|value| value.len())
+            .unwrap_or_default(),
+        duration_seconds: 0.0,
+        width: 0,
+        height: 0,
+        codec: String::new(),
+        created_at: String::new(),
+        modified_at: metadata
+            .and_then(|value| value.modified().ok())
+            .map(local_time)
+            .unwrap_or_default(),
+        analysis: None,
+        error: Some(error),
+    }
+}
+
+fn media_output(program: &str, arguments: &[&str]) -> Result<Output, String> {
+    let output = media_command(program)
+        .args(arguments)
+        .output()
+        .map_err(|_| format!("未找到 {program}。请安装 FFmpeg 并确保其已加入 PATH。"))?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        Err(format!("{program} 处理失败：{}", detail.trim()))
+    }
+}
+
+fn probe_video(path: &Path) -> Result<VideoRecord, String> {
+    let path_text = path.to_string_lossy().to_string();
+    let output = media_output(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            &path_text,
+        ],
+    )?;
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).map_err(app_error)?;
+    let stream = value["streams"]
+        .as_array()
+        .and_then(|streams| {
+            streams
+                .iter()
+                .find(|stream| stream["codec_type"] == "video")
+        })
+        .ok_or_else(|| "视频中没有可读取的画面轨道。".to_string())?;
+    let metadata = fs::metadata(path).map_err(app_error)?;
+    let duration_seconds = value["format"]["duration"]
+        .as_str()
+        .and_then(|value| value.parse().ok())
+        .or_else(|| {
+            stream["duration"]
+                .as_str()
+                .and_then(|value| value.parse().ok())
+        })
+        .unwrap_or_default();
+    let created_at = value["format"]["tags"]["creation_time"]
+        .as_str()
+        .or_else(|| stream["tags"]["creation_time"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    Ok(VideoRecord {
+        path: path_text,
+        name: path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_string(),
+        extension: path
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase(),
+        size_bytes: metadata.len(),
+        duration_seconds,
+        width: stream["width"].as_u64().unwrap_or_default() as u32,
+        height: stream["height"].as_u64().unwrap_or_default() as u32,
+        codec: stream["codec_name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        created_at,
+        modified_at: metadata.modified().map(local_time).unwrap_or_default(),
+        analysis: None,
+        error: None,
+    })
+}
+
+#[tauri::command]
+async fn scan_videos(state: State<'_, AppState>, path: String) -> Result<Vec<VideoRecord>, String> {
+    let root = PathBuf::from(path).canonicalize().map_err(app_error)?;
+    let root = authorize_path(&state, &root)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut records = Vec::new();
+        for entry in WalkDir::new(&root)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if entry.file_type().is_file() && is_video(entry.path()) {
+                match probe_video(entry.path()) {
+                    Ok(record) => records.push(record),
+                    Err(error) => {
+                        eprintln!("无法读取视频信息 {}：{error}", entry.path().display());
+                        records.push(basic_video_record(entry.path(), error));
+                    }
+                }
+            }
+        }
+        records.sort_by(|left, right| left.path.cmp(&right.path));
+        Ok(records)
+    })
+    .await
+    .map_err(app_error)?
+}
+
+fn extract_video_frames(record: &VideoRecord, max_side: u32) -> Result<Vec<String>, String> {
+    let temp_dir = std::env::temp_dir().join(format!("image-analyze-video-{}", Uuid::new_v4()));
+    fs::create_dir_all(&temp_dir).map_err(app_error)?;
+    let mut images = Vec::new();
+    let duration = record.duration_seconds.max(1.0);
+    let fractions = [0.05, 0.2, 0.4, 0.6, 0.8, 0.95];
+    for (index, fraction) in fractions.into_iter().enumerate() {
+        let timestamp = (duration * fraction).min((duration - 0.05).max(0.0));
+        let output_path = temp_dir.join(format!("frame-{index}.jpg"));
+        let timestamp_text = format!("{timestamp:.3}");
+        let scale = format!(
+            "scale={}:-2:force_original_aspect_ratio=decrease",
+            max_side.max(320)
+        );
+        let source = record.path.clone();
+        let target = output_path.to_string_lossy().to_string();
+        let output = media_command("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-ss",
+                &timestamp_text,
+                "-i",
+                &source,
+                "-frames:v",
+                "1",
+                "-vf",
+                &scale,
+                "-q:v",
+                "3",
+                "-y",
+                &target,
+            ])
+            .output()
+            .map_err(|_| "未找到 ffmpeg。请安装 FFmpeg 并确保其已加入 PATH。".to_string())?;
+        if output.status.success() && output_path.exists() {
+            images.push(BASE64.encode(fs::read(&output_path).map_err(app_error)?));
+        }
+    }
+    let _ = fs::remove_dir_all(&temp_dir);
+    if images.is_empty() {
+        Err("FFmpeg 未能从视频提取关键帧。".into())
+    } else {
+        Ok(images)
+    }
+}
+
+fn parse_video_analysis(content: &str) -> Result<VideoAnalysisResult, String> {
+    let trimmed = content.trim();
+    let value = serde_json::from_str::<serde_json::Value>(trimmed)
+        .or_else(|_| {
+            let start = trimmed.find('{').ok_or_else(|| {
+                serde_json::Error::io(std::io::Error::other("missing JSON object"))
+            })?;
+            let end = trimmed.rfind('}').ok_or_else(|| {
+                serde_json::Error::io(std::io::Error::other("missing JSON object"))
+            })?;
+            serde_json::from_str(&trimmed[start..=end])
+        })
+        .map_err(|_| "模型返回的视频分析结果不是有效 JSON。".to_string())?;
+    serde_json::from_value(value).map_err(app_error)
+}
+
+fn ask_ollama_video(
+    record: &VideoRecord,
+    settings: &AppSettings,
+) -> Result<VideoAnalysisResult, String> {
+    let images = extract_video_frames(record, settings.analysis_max_side)?;
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "suggested_filename": {"type": "string"},
+            "video_type": {"type": "string", "enum": ["电影影视", "手机拍摄", "屏幕录制", "动画", "其他"]},
+            "summary": {"type": "string"},
+            "tags": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 8},
+            "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+        },
+        "required": ["title", "suggested_filename", "video_type", "summary", "tags", "confidence"],
+        "additionalProperties": false
+    });
+    let prompt = format!(
+        "以下 {} 张图片按时间顺序来自同一个视频，时长约 {:.1} 秒，分辨率 {}×{}。综合全部关键帧判断视频内容。区分电影影视、手机拍摄、屏幕录制、动画和其他。不要凭单帧臆测具体影视作品名或人物身份；录屏应描述软件、游戏或操作内容；手机视频应描述主体、活动和场景。用简体中文给出详细但适合文件名的标题，suggested_filename 不含扩展名、日期和路径字符，只输出 JSON。",
+        images.len(), record.duration_seconds, record.width, record.height
+    );
+    let payload = json!({
+        "model": settings.model,
+        "stream": false,
+        "format": schema,
+        "think": false,
+        "options": {"temperature": 0, "num_predict": 640},
+        "messages": [{"role": "user", "content": prompt, "images": images}]
+    });
+    let response: serde_json::Value = Client::builder()
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(app_error)?
+        .post(format!(
+            "{}/api/chat",
+            settings.ollama_url.trim_end_matches('/')
+        ))
+        .json(&payload)
+        .send()
+        .map_err(|_| "请求 Ollama 失败。请确认服务和视觉模型可用。".to_string())?
+        .error_for_status()
+        .map_err(app_error)?
+        .json()
+        .map_err(app_error)?;
+    let content = response["message"]["content"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| response["message"]["thinking"].as_str())
+        .unwrap_or_default();
+    if content.trim().is_empty() {
+        return Err("Ollama 返回了空的视频分析结果。".into());
+    }
+    parse_video_analysis(content)
+}
+
+#[tauri::command]
+async fn analyze_videos(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut records: Vec<VideoRecord>,
+    settings: AppSettings,
+) -> Result<Vec<VideoRecord>, String> {
+    let worker_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let total = records
+            .iter()
+            .filter(|record| record.analysis.is_none())
+            .count();
+        let mut current = 0;
+        for record in &mut records {
+            if record.analysis.is_some() {
+                continue;
+            }
+            authorize_path(&worker_state, Path::new(&record.path))?;
+            let _ = app.emit(
+                "video-progress",
+                VideoProgress {
+                    current,
+                    total,
+                    file: record.name.clone(),
+                    status: "正在提取关键帧并识别".into(),
+                },
+            );
+            match ask_ollama_video(record, &settings) {
+                Ok(result) => {
+                    record.analysis = Some(result);
+                    record.error = None;
+                }
+                Err(error) => record.error = Some(error),
+            }
+            current += 1;
+            let _ = app.emit(
+                "video-progress",
+                VideoProgress {
+                    current,
+                    total,
+                    file: record.name.clone(),
+                    status: if record.analysis.is_some() {
+                        "已完成".into()
+                    } else {
+                        "识别失败".into()
+                    },
+                },
+            );
+        }
+        Ok(records)
+    })
+    .await
+    .map_err(app_error)?
+}
+
+#[tauri::command]
+async fn video_preview(
+    state: State<'_, AppState>,
+    path: String,
+    duration_seconds: f64,
+) -> Result<String, String> {
+    let path = authorize_path(&state, Path::new(&path))?;
+    let key = format!("video:{}", path.display());
+    if let Some(preview) = state
+        .preview_cache
+        .lock()
+        .map_err(app_error)?
+        .get(&key)
+        .cloned()
+    {
+        return Ok(preview);
+    }
+    let temp_dir = std::env::temp_dir().join(format!("image-analyze-preview-{}", Uuid::new_v4()));
+    fs::create_dir_all(&temp_dir).map_err(app_error)?;
+    let output_path = temp_dir.join("preview.jpg");
+    let source = path.to_string_lossy().to_string();
+    let target = output_path.to_string_lossy().to_string();
+    let timestamp = format!("{:.3}", (duration_seconds * 0.15).max(0.0));
+    let output = media_command("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-ss",
+            &timestamp,
+            "-i",
+            &source,
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=480:-2:force_original_aspect_ratio=decrease",
+            "-q:v",
+            "4",
+            "-y",
+            &target,
+        ])
+        .output()
+        .map_err(|_| "未找到 ffmpeg。请安装 FFmpeg 并确保其已加入 PATH。".to_string())?;
+    if !output.status.success() || !output_path.exists() {
+        let _ = fs::remove_dir_all(&temp_dir);
+        return Err("无法生成视频预览。".into());
+    }
+    let preview = format!(
+        "data:image/jpeg;base64,{}",
+        BASE64.encode(fs::read(&output_path).map_err(app_error)?)
+    );
+    let _ = fs::remove_dir_all(&temp_dir);
+    state
+        .preview_cache
+        .lock()
+        .map_err(app_error)?
+        .insert(key, preview.clone());
+    Ok(preview)
+}
+
+#[tauri::command]
+fn build_video_rename_plan(
+    state: State<AppState>,
+    records: Vec<VideoRecord>,
+) -> Result<Vec<OrganizePlanItem>, String> {
+    let mut reserved = HashSet::new();
+    let mut plans = Vec::new();
+    for record in records {
+        let Some(analysis) = record.analysis else {
+            continue;
+        };
+        let source = authorize_path(&state, Path::new(&record.path))?;
+        let parent = source
+            .parent()
+            .ok_or_else(|| "无法确定视频所在目录。".to_string())?;
+        let base = sanitize_component(
+            &without_image_extension(&analysis.suggested_filename),
+            "未命名视频",
+        );
+        let extension = sanitize_component(&record.extension, "mp4");
+        let mut sequence = 0usize;
+        let target = loop {
+            let suffix = if sequence == 0 {
+                String::new()
+            } else {
+                format!("-{sequence}")
+            };
+            let candidate = parent.join(format!("{base}{suffix}.{extension}"));
+            if candidate == source || (!candidate.exists() && reserved.insert(candidate.clone())) {
+                break candidate;
+            }
+            sequence += 1;
+        };
+        let unchanged = target == source;
+        plans.push(OrganizePlanItem {
+            source: record.path,
+            target: target.to_string_lossy().to_string(),
+            selected: !unchanged,
+            category: analysis.video_type,
+            filename: target
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or_default()
+                .to_string(),
+        });
+    }
+    Ok(plans)
+}
+
 #[tauri::command]
 fn get_settings(state: State<AppState>) -> Result<AppSettings, String> {
     let connection = open_db(&state.db_path)?;
@@ -482,6 +996,14 @@ fn get_settings(state: State<AppState>) -> Result<AppSettings, String> {
                 .map_err(app_error)
         })
         .unwrap_or_else(|| Ok(AppSettings::default()))
+}
+
+#[tauri::command]
+fn get_default_categories() -> Vec<String> {
+    DEFAULT_CATEGORIES
+        .iter()
+        .map(|category| category.to_string())
+        .collect()
 }
 
 #[tauri::command]
@@ -1247,7 +1769,10 @@ fn default_output_directory(state: State<AppState>, source_root: String) -> Resu
 fn without_image_extension(value: &str) -> String {
     let trimmed = value.trim();
     let lower = trimmed.to_lowercase();
-    for extension in [".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"] {
+    for extension in [
+        ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".mp4", ".mov", ".mkv", ".avi", ".webm",
+        ".m4v", ".wmv", ".flv", ".ts", ".mts", ".m2ts",
+    ] {
         if lower.ends_with(extension) {
             return trimmed[..trimmed.len() - extension.len()]
                 .trim_end()
@@ -1565,17 +2090,22 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             authorize_directory,
             scan_directory,
+            scan_videos,
             get_settings,
+            get_default_categories,
             save_settings,
             list_ollama_models,
             image_preview,
+            video_preview,
             analyze_images,
+            analyze_videos,
             get_analysis_status,
             cancel_analysis,
             pause_analysis,
             resume_analysis,
             default_output_directory,
             build_organize_plan,
+            build_video_rename_plan,
             execute_plan,
             list_history,
             undo_batch,
@@ -1601,6 +2131,7 @@ mod tests {
         assert_eq!(sanitize_component("a/b:*?", "fallback"), "a-b");
         assert_eq!(sanitize_component("...", "fallback"), "fallback");
         assert_eq!(without_image_extension("风景.jpg"), "风景");
+        assert_eq!(without_image_extension("旅行记录.MP4"), "旅行记录");
         let analysis = AnalysisResult {
             suggested_filename: "山峰日落.jpg".into(),
             theme: "自然风光".into(),
@@ -1611,6 +2142,13 @@ mod tests {
             detailed_filename_description(&analysis),
             "山峰日落_自然风光_山地日落"
         );
+    }
+
+    #[test]
+    fn video_extensions_are_detected() {
+        assert!(is_video(Path::new("movie.mp4")));
+        assert!(is_video(Path::new("screen-recording.MKV")));
+        assert!(!is_video(Path::new("photo.jpg")));
     }
 
     #[test]
@@ -1714,13 +2252,20 @@ mod tests {
     #[test]
     fn legacy_category_names_are_migrated() {
         let settings = normalize_settings(AppSettings {
-            categories: vec!["建筑".into(), "动漫".into(), "战争".into(), "建筑".into()],
+            categories: vec![
+                "建筑".into(),
+                "动漫".into(),
+                "战争".into(),
+                "建筑".into(),
+                "自定义分类".into(),
+            ],
             ..AppSettings::default()
         });
         assert_eq!(
-            settings.categories,
-            vec!["城市建筑", "卡通动漫", "战争军事"]
+            &settings.categories[..DEFAULT_CATEGORIES.len()],
+            DEFAULT_CATEGORIES
         );
+        assert_eq!(settings.categories.last().unwrap(), "自定义分类");
     }
 
     #[test]
